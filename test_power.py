@@ -1,0 +1,32 @@
+import unittest
+from power import CATEGORIES, calculate_power, weekly_record
+
+
+class PowerTests(unittest.TestCase):
+    def record(self, week, team, value, turnovers):
+        return {"week": week, "team_name": team, **dict.fromkeys(CATEGORIES, value), "TO": turnovers}
+
+    def test_actual_production_turnovers_and_unfinished_exclusion(self):
+        rows = [self.record(1, "A", 20, 1), self.record(1, "B", 10, 2),
+                self.record(2, "A", 0, 99), self.record(2, "B", 99, 0)]
+        result = calculate_power(rows, ["A", "B"], 2).set_index("team_name")
+        self.assertEqual(result.loc["A", "power_score"], 100)
+        self.assertEqual(result.loc["B", "power_score"], 0)
+        self.assertEqual(result.loc["A", "TO_rank"], 1)
+        self.assertEqual(result.loc["A", "weeks_used"], 1)
+
+    def test_ties_are_neutral_and_missing_weeks_excluded(self):
+        rows = [self.record(1, "A", 10, 1), self.record(1, "B", 10, 1),
+                self.record(2, "A", 999, 0)]
+        result = calculate_power(rows, ["A", "B"], 3)
+        self.assertEqual(result.power_score.tolist(), [50, 50])
+        self.assertEqual(result.power_rank.tolist(), [1, 1])
+        self.assertTrue(weekly_record(1, "A", {}) is None)
+
+    def test_first_week_is_explicitly_provisional(self):
+        result = calculate_power([self.record(1, "A", 10, 1), self.record(1, "B", 9, 2)], ["A", "B"], 1)
+        self.assertTrue(result.provisional.all())
+
+
+if __name__ == "__main__":
+    unittest.main()

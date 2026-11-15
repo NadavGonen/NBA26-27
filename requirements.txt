@@ -2,3 +2,4 @@ streamlit
 pandas
 plotly
 espn-api
+tzdata

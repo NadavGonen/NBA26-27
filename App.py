@@ -4,13 +4,34 @@ import pandas as pd
 import altair as alt
 from espn_api.basketball import League
 import plotly.express as px
+from projections import load_projections
+from power import calculate_roster_power
+from records_view import capture_records, render_records, short_name
+from win_plan import render_win_plan
 
 
 # --- PAGE CONFIG ---
-st.set_page_config(page_title="NBA Fantasy Dashboard", layout="wide")
+st.set_page_config(page_title="NBA Fantasy Dashboard 2026-27", layout="wide")
 
 LEAGUE_ID = 258148190
 YEAR = 2027
+
+
+def project_matchup(league, box, week, category_totals=None):
+    snapshot = st.session_state.get("projection_data", {})
+    result = snapshot.get("results", {}).get((week, box.home_team.team_id, box.away_team.team_id))
+    if result:
+        if category_totals is not None:
+            category_totals.update(result["totals"])
+        note = "Current totals + current-season averages for remaining games in each day's ESPN active lineup."
+        if result["warnings"]:
+            note += " Partial estimate: " + "; ".join(result["warnings"])
+        return result["score"], note
+    if week < int(league.currentMatchupPeriod):
+        if category_totals is not None:
+            category_totals.update(home=getattr(box, "home_stats", {}), away=getattr(box, "away_stats", {}))
+        return (int(box.home_wins), int(box.away_wins)), "Completed matchup: projected equals final result."
+    return None, "Projection not loaded. Click Load / Refresh Data."
 
 
 # ==========================================
@@ -29,6 +50,7 @@ def build_league() -> League:
 
 def load_league_data():
     league = build_league()
+    league.fetch_league()
     settings = league.settings
     reg_season_limit = getattr(settings, "reg_season_count", 19)
 
@@ -102,9 +124,12 @@ def load_league_data():
 
     # --- 2. בניית טבלת ניצחונות הקטגוריות השבועית (Week Score Matrix) ---
     score_records = []
+    record_rows, record_errors = [], []
     for w in range(1, current_week + 1):
         try:
             boxes = league.box_scores(w)
+            if w < current_week:
+                record_rows.extend(capture_records(w, boxes))
             for box in boxes:
                 h_name = box.home_team.team_name.strip()
                 a_name = box.away_team.team_name.strip()
@@ -115,7 +140,8 @@ def load_league_data():
                 score_records.append({"Week": f"Week {w}", "Team": h_name, "Category Wins": h_cat_wins})
                 score_records.append({"Week": f"Week {w}", "Team": a_name, "Category Wins": a_cat_wins})
         except Exception as err:
-            pass
+            if w < current_week:
+                record_errors.append(w)
 
     df_scores_raw = pd.DataFrame(score_records)
     if not df_scores_raw.empty:
@@ -139,42 +165,12 @@ def load_league_data():
 
         df_matchups = df_matchups[df_matchups["week"].isin(valid_weeks)].reset_index(drop=True)
 
-    categories = ["PTS", "REB", "AST", "STL", "BLK", "3PM", "FG%", "FT%", "TO"]
-    team_cat_totals = df_players.groupby("team_name")[categories].mean().reset_index()
+    df_team_scores = calculate_roster_power(league.teams, league.year)
 
-    num_teams = len(team_cat_totals)
-
-    for cat in categories:
-        ascending_order = True if cat == "TO" else False
-        team_cat_totals[f"{cat}_rank"] = team_cat_totals[cat].rank(ascending=ascending_order, method="min")
-
-        min_val = team_cat_totals[cat].min()
-        max_val = team_cat_totals[cat].max()
-        val_range = max_val - min_val if max_val != min_val else 1.0
-
-        padded_max = max_val + (val_range * 0.15)
-        padded_min = max(0, min_val - (val_range * 0.05))
-        padded_range = padded_max - padded_min if padded_max != padded_min else 1.0
-
-        if cat == "TO":
-            normalized = (padded_max - team_cat_totals[cat]) / padded_range
-        else:
-            normalized = (team_cat_totals[cat] - padded_min) / padded_range
-
-        team_cat_totals[f"{cat}_score"] = (normalized * 9.0 + 1.0).clip(1.0, 9.6).round(1)
-
-        def get_tier_color(rank):
-            if rank <= 2:
-                return "#28a745"  # טופ 3 - ירוק
-            elif rank > num_teams - 2:
-                return "#dc3545"  # 3 אחרונות - אדום
-            return "#6c757d"  # אמצע - אפור
-
-        team_cat_totals[f"{cat}_color"] = team_cat_totals[f"{cat}_rank"].apply(get_tier_color)
-
-    df_team_scores = team_cat_totals
-
-    return df_teams, df_matchups, df_players, df_team_scores, current_week, df_week_scores
+    projection_data = load_projections(league)
+    projection_data["records"] = record_rows
+    projection_data["record_errors"] = record_errors
+    return df_teams, df_matchups, df_players, df_team_scores, current_week, df_week_scores, projection_data
 
 
 # מילון צבעים קבוע לכל הקבוצות בליגה
@@ -200,14 +196,24 @@ if "df_teams" not in st.session_state:
     st.session_state["current_week"] = 1
     st.session_state["df_week_scores"] = None
 
-col_title, col_btn = st.columns([4, 1])
-with col_title:
-    st.title("🏀 NBA Fantasy Dashboard - 2026/27 (9-Cat)")
-with col_btn:
-    st.write("")
+st.markdown("""
+<style>
+.dashboard-heading {text-align:center;font-size:clamp(28px,3.5vw,48px);font-weight:800;letter-spacing:-1px;margin:4px 0 22px;}
+.st-key-dashboard_refresh {width:230px;max-width:100%;margin:0 auto 18px;}
+[data-testid="stTabs"] [data-baseweb="tab-list"] {justify-content:center;gap:12px;border-bottom:none;padding:10px 4px 18px;}
+[data-testid="stTabs"] [data-baseweb="tab"] {height:54px;padding:0 30px;border-radius:14px;background:rgba(128,128,128,.08);border:1px solid rgba(128,128,128,.15);transition:background .15s;}
+[data-testid="stTabs"] [data-baseweb="tab"] p {font-size:18px;font-weight:650;}
+[data-testid="stTabs"] [data-baseweb="tab"]:hover {background:rgba(128,128,128,.16);}
+[data-testid="stTabs"] [data-baseweb="tab"][aria-selected="true"] {background:#26364b;color:#fff;border-color:#26364b;box-shadow:0 3px 10px #00000015;}
+[data-testid="stTabs"] [data-baseweb="tab-highlight"], [data-testid="stTabs"] [data-baseweb="tab-border"] {display:none;}
+@media(max-width:600px) {[data-testid="stTabs"] [data-baseweb="tab"] {padding:0 17px;}}
+</style>
+<h1 class="dashboard-heading">NBA Fantasy Dashboard 2026-27</h1>
+""", unsafe_allow_html=True)
+with st.container(key="dashboard_refresh"):
     if st.button("🔄 Load / Refresh Data", use_container_width=True):
         with st.spinner("Fetching data from ESPN API..."):
-            df_t, df_m, df_p, df_s, curr_w, df_ws = load_league_data()
+            df_t, df_m, df_p, df_s, curr_w, df_ws, projection_data = load_league_data()
             if df_t is not None and not df_t.empty:
                 df_t["color"] = df_t["team_name"].map(st.session_state["TEAM_COLORS"]).fillna("#333333")
             st.session_state["df_teams"] = df_t
@@ -215,13 +221,14 @@ with col_btn:
             st.session_state["df_players"] = df_p
             st.session_state["df_team_scores"] = df_s
             st.session_state["current_week"] = curr_w
+            st.session_state["projection_data"] = projection_data
             st.session_state["df_week_scores"] = df_ws
         st.success("Data loaded successfully!")
         st.rerun()
 
 if st.session_state["df_teams"] is None:
     try:
-        df_t, df_m, df_p, df_s, curr_w, df_ws = load_league_data()
+        df_t, df_m, df_p, df_s, curr_w, df_ws, projection_data = load_league_data()
         if df_t is not None and not df_t.empty:
             df_t["color"] = df_t["team_name"].map(st.session_state["TEAM_COLORS"]).fillna("#333333")
         st.session_state["df_teams"] = df_t
@@ -230,6 +237,7 @@ if st.session_state["df_teams"] is None:
         st.session_state["df_team_scores"] = df_s
         st.session_state["current_week"] = curr_w
         st.session_state["df_week_scores"] = df_ws
+        st.session_state["projection_data"] = projection_data
     except Exception as e:
         st.warning(f"Could not auto-load data yet. Please click 'Load / Refresh Data'. Error: {e}")
 
@@ -237,7 +245,7 @@ if st.session_state["df_teams"] is None:
 
 # region 2: APP TABS & VIEWS
 
-tabs = st.tabs(["Standing", "Roster", "Matchup","testing"])
+tabs = st.tabs(["Standing", "Roster", "Matchup", "Records"])
 
 # ------------------------------------------
 # region SUB-REGION: TAB 0 - STANDINGS
@@ -308,7 +316,7 @@ with tabs[0]:
         teams_list = df_teams_raw["team_name"].unique().tolist()
 
         # חלוקה לעמודות
-        col_left, col_right = st.columns([1, 1])
+        col_left, col_right = st.columns([2, 3], gap="small")
 
         with col_left:
             st.markdown("<h3 style='text-align: center;'>Teams Table Regular Season</h3>", unsafe_allow_html=True)
@@ -377,70 +385,65 @@ with tabs[0]:
         # 🎯 פירוט 9 הקטגוריות לגובה (רק לפי לחיצה בגרף)
         # ----------------------------------------------------
         st.divider()
-        st.markdown("## 🔍 Detailed Category Breakdown & Total Rating")
-
-        # קביעת הקבוצה הנבחרת: לפי הלחיצה בלבד (או הראשונה ברשימה ברירת מחדל)
-        selected_team = selected_from_chart if (selected_from_chart and selected_from_chart in teams_list) else \
-        teams_list[0]
+        selected_team = selected_from_chart if selected_from_chart in teams_list else st.session_state.get("standing_selected_team", teams_list[0])
+        st.session_state["standing_selected_team"] = selected_team
         team_hex = team_colors.get(selected_team, "#1f77b4")
-
-        # הצגת שם הקבוצה המודגש בצבע שלה
-        st.markdown(
-            f"<h2 style='text-align: center; color: {team_hex}; background-color: rgba(255,255,255,0.05); padding: 10px; border-radius: 8px; border: 2px solid {team_hex};'>"
-            f"● {selected_team}"
-            f"</h2>",
-            unsafe_allow_html=True
-        )
-
+        from html import escape
+        st.markdown(f'<h2 style="text-align:center;color:{team_hex};">{escape(selected_team)}</h2>', unsafe_allow_html=True)
         df_cat_scores = st.session_state.get("df_team_scores")
-
-        if df_cat_scores is not None and not df_cat_scores.empty:
+        if df_cat_scores is not None and not df_cat_scores.empty and "power_score" in df_cat_scores:
             categories = ["PTS", "REB", "AST", "STL", "BLK", "3PM", "FG%", "FT%", "TO"]
-
-            # צביעת הקבוצה הנבחרת בצבעה והשאר באפור
-            df_cat_scores['display_color'] = df_cat_scores['team_name'].apply(
-                lambda t: team_hex if t == selected_team else "#a6a6a6"
+            df_cat_scores = df_cat_scores.copy()
+            selected = df_cat_scores[df_cat_scores.team_name == selected_team].iloc[0]
+            n = len(df_cat_scores)
+            ordered = sorted(categories, key=lambda cat: selected[f"{cat}_rank"])
+            category_data = pd.DataFrame([{
+                "Category": cat, "Rank": int(selected[f"{cat}_rank"]),
+                "Label": f"{int(selected[f'{cat}_rank'])} / {n}",
+                "Strength": round(float(selected[cat]) * 100, 1),
+                "Color": "#a6a6a6" if selected[f"{cat}_color"] == "#6c757d" else selected[f"{cat}_color"]} for cat in ordered])
+            category_column, power_column = st.columns(2, gap="small")
+            chart_height = max(440, n * 44 + 70)
+            chart_layout = dict(
+                height=chart_height, showlegend=False, bargap=0.28,
+                font=dict(size=13), paper_bgcolor="rgba(0,0,0,0)",
+                plot_bgcolor="rgba(0,0,0,0)",
             )
-
-            # --- 1. רשת 3x3 של 9 גרפים עומדים (ציר X = קבוצות, ציר Y = ערך הקטגוריה) ---
-            st.markdown("### 📊 9-Category Rankings")
-
-            for row_idx in range(0, 9, 3):
-                cols = st.columns(3)
-                for c_idx in range(3):
-                    cat_name = categories[row_idx + c_idx]
-                    with cols[c_idx]:
-                        # עבור TO נמוך זה טוב יותר (ascending=True), לשאר גבוה זה טוב יותר (ascending=False)
-                        asc = True if cat_name == "TO" else False
-                        df_sub = df_cat_scores.sort_values(by=cat_name, ascending=asc).copy()
-
-                        cat_chart = alt.Chart(df_sub).mark_bar().encode(
-                            x=alt.X('team_name:N', sort=None, title=None,
-                                    axis=alt.Axis(labelAngle=-45, labelLimit=100)),
-                            y=alt.Y(f'{cat_name}:Q', title=cat_name),
-                            color=alt.Color('display_color:N', scale=None),
-                            tooltip=['team_name', alt.Tooltip(f'{cat_name}:Q', format='.2f')]
-                        ).properties(title=f"Category: {cat_name}", height=280)
-
-                        st.altair_chart(cat_chart, use_container_width=True)
-
-            # --- 2. גרף שכלול כללי עומד ---
-            st.divider()
-            st.markdown("### 🏆 Overall League Power Ranking (Composite Score)")
-
-            score_cols = [f"{c}_score" for c in categories if f"{c}_score" in df_cat_scores.columns]
-            if score_cols:
-                df_cat_scores['total_composite_score'] = df_cat_scores[score_cols].mean(axis=1).round(2)
-                df_total = df_cat_scores.sort_values(by='total_composite_score', ascending=False).copy()
-
-                total_chart = alt.Chart(df_total).mark_bar().encode(
-                    x=alt.X('team_name:N', sort=None, title=None, axis=alt.Axis(labelAngle=-45, labelLimit=120)),
-                    y=alt.Y('total_composite_score:Q', title='Composite Power Rating (1.0 - 10.0)'),
-                    color=alt.Color('display_color:N', scale=None),
-                    tooltip=['team_name', alt.Tooltip('total_composite_score:Q', title='Power Score')]
-                ).properties(height=350)
-
-                st.altair_chart(total_chart, use_container_width=True)
+            with category_column:
+                st.markdown('<h3 style="text-align:center;font-size:24px;margin-bottom:12px;">Category strengths</h3>', unsafe_allow_html=True)
+                category_fig = px.bar(category_data, x="Strength", y="Category", orientation="h", text="Label",
+                                      category_orders={"Category": ordered},
+                                      labels={"Strength": "Relative category strength (0-100)"},
+                                      hover_data={"Rank": True, "Label": False, "Color": False})
+                category_fig.update_traces(marker_color=category_data.Color.tolist(), textposition="outside", cliponaxis=False, width=0.72)
+                category_fig.update_layout(**chart_layout, xaxis_range=[110, 0],
+                                           margin=dict(l=55, r=45, t=15, b=65))
+                category_fig.update_yaxes(side="right", title=None, tickfont_size=13, automargin=False)
+                category_fig.update_yaxes(categoryorder="array", categoryarray=ordered,
+                                         autorange=False, range=[max(9, n) - 0.5, -0.5])
+                category_fig.update_xaxes(visible=False)
+                st.plotly_chart(category_fig, use_container_width=True, config={"displayModeBar": False})
+            with power_column:
+                st.markdown('<h3 style="text-align:center;font-size:24px;margin-bottom:12px;">Overall league power</h3>', unsafe_allow_html=True)
+                league_data = df_cat_scores.sort_values("power_score", ascending=False).copy()
+                league_data["Color"] = league_data.team_name.map(lambda name: team_hex if name == selected_team else "#a6a6a6")
+                league_data["Label"] = league_data.apply(lambda row: f"#{int(row.power_rank)} | {row.power_score:.1f}", axis=1)
+                league_fig = px.bar(league_data, x="power_score", y="team_name", orientation="h", text="Label",
+                                    category_orders={"team_name": league_data.team_name.tolist()},
+                                    labels={"power_score": "Power (0-100)", "team_name": ""}, hover_data=["power_rank"])
+                league_fig.update_traces(marker_color=league_data.Color.tolist(), textposition="outside", cliponaxis=False, width=0.72)
+                league_fig.update_layout(**chart_layout, xaxis_range=[0, 110],
+                                         margin=dict(l=45, r=55, t=15, b=65))
+                short_names = [short_name(name) for name in league_data.team_name]
+                league_fig.update_yaxes(title=None, tickfont_size=13, automargin=False,
+                                        tickmode="array", tickvals=league_data.team_name.tolist(),
+                                        ticktext=short_names)
+                league_fig.update_yaxes(categoryorder="array", categoryarray=league_data.team_name.tolist(),
+                                       autorange=False, range=[max(9, n) - 0.5, -0.5])
+                league_fig.update_xaxes(visible=False)
+                st.plotly_chart(league_fig, use_container_width=True, config={"displayModeBar": False})
+        else:
+            st.info("Refresh data to calculate power ratings from player averages.")
 
     else:
         st.info("Please click the 'Load / Refresh Data' button above to load the league table.")
@@ -548,57 +551,6 @@ with tabs[1]:
             st.markdown(f"### Roster for: {selected_team}")
             st.dataframe(styled_roster, use_container_width=True, hide_index=True)
 
-            # ----------------------------------------------------
-            # דירוג קטגוריות וגרף (סדר יורד נקי: הגבוה ביותר למעלה)
-            # ----------------------------------------------------
-            st.write("---")
-            st.subheader("📊 Team Category Power Ranking (1.0 - 10.0 Scale)")
-
-            if df_s is not None and not df_s.empty:
-                t_score_row = df_s[df_s["team_name"] == selected_team]
-
-                if not t_score_row.empty:
-                    categories = ["PTS", "REB", "AST", "STL", "BLK", "3PM", "FG%", "FT%", "TO"]
-                    cat_scores = []
-
-                    for cat in categories:
-                        score_val = float(t_score_row[f"{cat}_score"].values[0])
-                        color_val = str(t_score_row[f"{cat}_color"].values[0])
-                        cat_scores.append({
-                            "Category": cat,
-                            "Score": round(score_val, 1),
-                            "Color": color_val
-                        })
-
-                    # מיון יורד (מהגבוה לקטן)
-                    df_chart = pd.DataFrame(cat_scores).sort_values(by="Score", ascending=False).reset_index(drop=True)
-
-                    fig = px.bar(
-                        df_chart,
-                        x="Score",
-                        y="Category",
-                        orientation="h",
-                        text="Score",
-                        title=f"Category Ratings for {selected_team}",
-                        labels={"Score": "Rating (1.0 - 10.0)", "Category": "Category"},
-                        category_orders={"Category": df_chart["Category"].tolist()}
-                    )
-
-                    # צביעה אינדיבידואלית לעמודות
-                    fig.update_traces(
-                        marker_color=df_chart["Color"].tolist(),
-                        texttemplate='%{text:.1f}',
-                        textposition='outside'
-                    )
-
-                    fig.update_layout(
-                        xaxis=dict(range=[0, 10.5]),
-                        height=380,
-                        margin=dict(l=20, r=20, t=40, b=20),
-                        showlegend=False
-                    )
-
-                    st.plotly_chart(fig, use_container_width=True)
     else:
         st.info("Please load data first using the 'Load / Refresh Data' button at the top.")
 # endregion
@@ -608,7 +560,23 @@ with tabs[1]:
 # region SUB-REGION: TAB 2 - MATCHUP ANALYSIS
 # ------------------------------------------
 with tabs[2]:
-    st.markdown("<h2 style='text-align: center;'>Head-to-Head Weekly Matchup Analysis</h2>", unsafe_allow_html=True)
+    from html import escape
+
+    st.markdown('<h2 style="text-align:center;">Weekly Matchup</h2>',
+                unsafe_allow_html=True)
+    st.markdown("""
+<style>
+.matchup-score {font-size:clamp(32px,5vw,56px);font-weight:800;line-height:1.2;text-align:center;margin:12px 0;}
+.matchup-summary {text-align:center;font-size:13px;opacity:.7;min-height:42px;margin-bottom:18px;}
+.st-key-matchup_week_picker {width:110px;max-width:100%;margin-inline:auto;}
+.st-key-matchup_game_picker {max-width:100%;margin-inline:auto;}
+.st-key-matchup_controls {width:820px;max-width:100%;margin-inline:auto;}
+.st-key-matchup_week_picker label,.st-key-matchup_game_picker label {justify-content:center;width:100%;}
+.st-key-matchup_controls [data-baseweb="select"] [data-baseweb="value-container"] {justify-content:center;text-align:center;}
+.st-key-matchup_controls [data-baseweb="select"] [data-baseweb="value-container"] > div {text-align:center;}
+.st-key-matchup_controls [data-baseweb="select"] > div > div:first-child {justify-content:center;text-align:center;}
+</style>
+""", unsafe_allow_html=True)
 
     try:
         league = build_league()
@@ -617,9 +585,11 @@ with tabs[2]:
         # בחירת שבוע דינמית (משבוע 1 ועד השבוע האקטיבי)
         weeks_list = list(range(1, curr_w + 1))
 
-        col_w, _ = st.columns([1, 2])
-        with col_w:
-            selected_week = st.selectbox("Select Week", weeks_list, index=len(weeks_list) - 1)
+        with st.container(key="matchup_controls"):
+            matchup_column, week_column = st.columns([5, 1], gap="small", vertical_alignment="bottom")
+        with week_column:
+            with st.container(key="matchup_week_picker"):
+                selected_week = st.selectbox("Select Week", weeks_list, index=len(weeks_list) - 1)
 
         boxes = league.box_scores(selected_week)
 
@@ -631,7 +601,13 @@ with tabs[2]:
                 label = f"{h_team} vs {a_team}"
                 matchup_dict[label] = box
 
-            selected_matchup_label = st.selectbox("Select Matchup", list(matchup_dict.keys()))
+            picker_width = min(680, max(280, max(len(label) for label in matchup_dict) * 8 + 60))
+            st.markdown(f'<style>.st-key-matchup_controls {{width:{picker_width + 126}px;}}'
+                        '.st-key-matchup_game_picker {width:100%;}</style>',
+                        unsafe_allow_html=True)
+            with matchup_column:
+                with st.container(key="matchup_game_picker"):
+                    selected_matchup_label = st.selectbox("Select Matchup", list(matchup_dict.keys()))
 
             if selected_matchup_label:
                 box = matchup_dict[selected_matchup_label]
@@ -646,81 +622,79 @@ with tabs[2]:
                 h_cat_wins = int(getattr(box, 'home_wins', 0))
                 a_cat_wins = int(getattr(box, 'away_wins', 0))
 
-                st.markdown("<br>", unsafe_allow_html=True)
-                c1, c2, c3 = st.columns([2, 2, 2])
-                with c1:
-                    st.markdown(f"<h2 style='text-align: center; color: {h_color};'>{h_team}</h2>",
-                                unsafe_allow_html=True)
-                with c2:
-                    st.markdown(f"<h2 style='text-align: center;'>{h_cat_wins} - {a_cat_wins}</h2>",
-                                unsafe_allow_html=True)
-                    st.markdown("<p style='text-align: center; color: #888;'>Category Wins</p>", unsafe_allow_html=True)
-                with c3:
-                    st.markdown(f"<h2 style='text-align: center; color: {a_color};'>{a_team}</h2>",
-                                unsafe_allow_html=True)
-
-                st.divider()
-                st.markdown("<h3 style='text-align: center;'>9-Cat Live Breakdown</h3>", unsafe_allow_html=True)
-
-                h_stats = getattr(box, 'home_stats', {}) or {}
-                a_stats = getattr(box, 'away_stats', {}) or {}
-
+                ties = max(0, 9 - h_cat_wins - a_cat_wins)
+                status = "Matchup tied" if h_cat_wins == a_cat_wins else (
+                    f"{h_team if h_cat_wins > a_cat_wins else a_team} leads by "
+                    f"{abs(h_cat_wins - a_cat_wins)} categories")
+                projected_categories = {}
+                try:
+                    projected_score, projection_note = project_matchup(league, box, selected_week, projected_categories)
+                except (AttributeError, TypeError, ValueError, KeyError):
+                    projected_score, projection_note = None, "Projection unavailable: incomplete ESPN data."
+                if projected_score is not None:
+                    p_home, p_away = projected_score
+                    projected_html = (f'<span style="color:{h_color}">{p_home}</span> '
+                                      f'<span style="opacity:.3">:</span> <span style="color:{a_color}">{p_away}</span>')
+                else:
+                    projected_html = '<span style="opacity:.45">— : —</span>'
+                h_stats = getattr(box, "home_stats", {}) or {}
+                a_stats = getattr(box, "away_stats", {}) or {}
                 categories = ["PTS", "REB", "AST", "STL", "BLK", "3PM", "FG%", "FT%", "TO"]
-                breakdown_rows = []
 
-                for cat in categories:
-                    h_raw = h_stats.get(cat, {}).get('value', 0) if isinstance(h_stats.get(cat), dict) else h_stats.get(
-                        cat, 0)
-                    a_raw = a_stats.get(cat, {}).get('value', 0) if isinstance(a_stats.get(cat), dict) else a_stats.get(
-                        cat, 0)
+                def category_table(home_stats, away_stats):
+                    rows = []
+                    for cat in categories:
+                        def read_value(stats):
+                            value = stats.get(cat)
+                            return value.get("value") if isinstance(value, dict) else value
 
-                    h_val = float(h_raw)
-                    a_val = float(a_raw)
+                        h_value, a_value = read_value(home_stats), read_value(away_stats)
+                        available = h_value is not None and a_value is not None
+                        h_value = float(h_value) if h_value is not None else None
+                        a_value = float(a_value) if a_value is not None else None
+                        h_leads = available and (h_value < a_value if cat == "TO" else h_value > a_value)
+                        a_leads = available and (a_value < h_value if cat == "TO" else a_value > h_value)
 
-                    if cat in ["FG%", "FT%"]:
-                        h_str = f"{h_val:.3f}"
-                        a_str = f"{a_val:.3f}"
-                    else:
-                        h_str = f"{int(h_val)}" if h_val.is_integer() else f"{h_val:.1f}"
-                        a_str = f"{int(a_val)}" if a_val.is_integer() else f"{a_val:.1f}"
+                        def cell(value, leads, color):
+                            text = "&mdash;" if value is None else (f"{value:.3f}" if cat in ("FG%", "FT%") else f"{value:,.1f}".removesuffix(".0"))
+                            style = f"color:{color};font-weight:750;" if leads else "color:inherit;opacity:.7;"
+                            return f'<td style="{style}">{text}</td>'
 
-                    if cat == "TO":
-                        h_lead = h_val < a_val and h_val > 0
-                        a_lead = a_val < h_val and a_val > 0
-                    else:
-                        h_lead = h_val > a_val
-                        a_lead = a_val > h_val
+                        rows.append(f'<tr>{cell(h_value, h_leads, h_color)}<td><b>{cat}</b></td>{cell(a_value, a_leads, a_color)}</tr>')
+                    return (f'<table class="matchup-breakdown"><thead><tr><th>{escape(h_team)}</th>'
+                            f'<th>Category</th><th>{escape(a_team)}</th></tr></thead>'
+                            f'<tbody>{"".join(rows)}</tbody></table>')
 
-                    # עיצוב ללא אימוג'י - רק צבע והדגשה במידה ומוביל
-                    h_style = f"color: {h_color}; font-weight: bold; text-align: center;" if h_lead else "text-align: center; color: #666;"
-                    a_style = f"color: {a_color}; font-weight: bold; text-align: center;" if a_lead else "text-align: center; color: #666;"
-
-                    breakdown_rows.append({
-                        h_team: f"<span style='{h_style}'>{h_str}</span>",
-                        "Category": f"<b>{cat}</b>",
-                        a_team: f"<span style='{a_style}'>{a_str}</span>"
-                    })
-
-                df_bd = pd.DataFrame(breakdown_rows)
-
-                # עיצוב ומרכוז מלא של הטבלה למרכז הדף
-                styled_bd = (
-                    df_bd.style
-                    .hide(axis="index")
-                    .set_table_styles([
-                        {'selector': 'th',
-                         'props': [('text-align', 'center !important'), ('vertical-align', 'middle !important'),
-                                   ('font-weight', 'bold')]},
-                        {'selector': 'td',
-                         'props': [('text-align', 'center !important'), ('vertical-align', 'middle !important')]}
-                    ])
-                )
-
-                # עטיפה ב-div ממורכז במרכז המסך
+                st.markdown("""
+<style>
+.matchup-breakdowns {display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:28px;direction:ltr;}
+.matchup-breakdowns section {min-width:0;border:1px solid #80808035;border-radius:16px;padding:22px 18px;background:linear-gradient(135deg,#8080800b,#80808002);}
+.matchup-breakdowns p {text-align:center;font-size:13px;opacity:.75;min-height:40px;}
+.matchup-breakdowns h3 {text-align:center;font-size:24px;margin:8px 0 20px;}
+.matchup-breakdown {width:100%;border-collapse:collapse;table-layout:fixed;}
+.matchup-breakdown th,.matchup-breakdown td {border:1px solid #80808035;padding:14px 10px;text-align:center;font-size:17px;font-variant-numeric:tabular-nums;}
+.matchup-breakdown th {font-size:15px;overflow-wrap:anywhere;}
+.matchup-breakdown th:nth-child(2) {width:22%;}
+@media(max-width:750px) {.matchup-breakdowns {grid-template-columns:1fr;}}
+</style>
+""", unsafe_allow_html=True)
+                current_table = category_table(h_stats, a_stats)
+                projected_table = category_table(projected_categories.get("home", {}), projected_categories.get("away", {}))
+                current_score_html = (f'<span style="color:{h_color}">{h_cat_wins}</span> '
+                                      f'<span style="opacity:.3">:</span> <span style="color:{a_color}">{a_cat_wins}</span>')
                 st.markdown(
-                    f"<div style='display: flex; justify-content: center; width: 100%;'>{styled_bd.to_html(escape=False)}</div>",
-                    unsafe_allow_html=True
-                )
+                    f'<div class="matchup-breakdowns"><section><h3>Current results</h3>'
+                    f'<p>Week {selected_week} &middot; Stats accumulated through the latest refresh.</p>'
+                    f'<div class="matchup-score">{current_score_html}</div>'
+                    f'<div class="matchup-summary">{escape(status)} &middot; {ties} tied categories</div>'
+                    f'{current_table}</section>'
+                    f'<section><h3>Projected final results</h3>'
+                    f'<p>Current stats + season averages for remaining games in the active lineup for each day.</p>'
+                    f'<div class="matchup-score">{projected_html}</div>'
+                    f'<div class="matchup-summary">Week {selected_week} &middot; Estimated category wins at the end of the matchup</div>'
+                    f'{projected_table}</section></div>',
+                    unsafe_allow_html=True)
+                render_win_plan(league, box, selected_week, st.session_state.get("projection_data", {}))
 
         else:
             st.info(f"No matchups found for Week {selected_week}.")
@@ -731,114 +705,8 @@ with tabs[2]:
 # endregion
 
 
-# ------------------------------------------
-# region TAB 3 - LIVE MATCHUPS DETAILED BREAKDOWN
-# ------------------------------------------
 with tabs[3]:
-    st.markdown("## ⚔️ Live Matchups Detailed 9-Cat Breakdown")
-    st.write("תוצאות עומק בלייב לפי 9 קטגוריות עבור השבוע הפעיל הנוכחי.")
-
-    try:
-        league = build_league()
-        curr_w = st.session_state.get("current_week", getattr(league, "currentMatchupPeriod", 2))
-
-        st.info(f"📌 מציג פירוט קטגוריות בלייב עבור **Week {curr_w}**")
-
-        boxes = league.box_scores(curr_w)
-        categories = ["PTS", "REB", "AST", "STL", "BLK", "3PM", "FG%", "FT%", "TO"]
-
-        if boxes:
-            for idx, box in enumerate(boxes, start=1):
-                h_team = box.home_team.team_name.strip()
-                a_team = box.away_team.team_name.strip()
-
-                h_cat_wins = int(getattr(box, 'home_wins', 0))
-                a_cat_wins = int(getattr(box, 'away_wins', 0))
-                ties = 9 - (h_cat_wins + a_cat_wins)
-
-                # כותרת למאצ'אפ כולל תוצאה כללית
-                st.markdown(
-                    f"### 🏀 Matchup {idx}: {h_team} ({h_cat_wins}) vs ({a_cat_wins}) {a_team}"
-                )
-
-                # שליפת נתוני 9 הקטגוריות בלייב מתוך אובייקט ה-box
-                h_stats = getattr(box, 'home_stats', {}) or {}
-                a_stats = getattr(box, 'away_stats', {}) or {}
-
-                rows = []
-                for cat in categories:
-                    # שליפת הערך של הקבוצה הביתית והאורחת
-                    h_val = h_stats.get(cat, {}).get('value', 0) if isinstance(h_stats.get(cat), dict) else h_stats.get(cat, 0)
-                    a_val = a_stats.get(cat, {}).get('value', 0) if isinstance(a_stats.get(cat), dict) else a_stats.get(cat, 0)
-
-                    # עיגול אחוזים ל-3 ספרות ושאר הסטטיסטיקות ל-1/0 ספרות
-                    if cat in ["FG%", "FT%"]:
-                        h_str = f"{float(h_val):.3f}"
-                        a_str = f"{float(a_val):.3f}"
-                    else:
-                        h_str = f"{float(h_val):.1f}".rstrip('0').rstrip('.')
-                        a_str = f"{float(a_val):.1f}".rstrip('0').rstrip('.')
-
-                    # סימון מוביל בקטגוריה (ב-TO נמוך זה מוביל)
-                    if cat == "TO":
-                        h_win = float(h_val) < float(a_val)
-                        a_win = float(a_val) < float(h_val)
-                    else:
-                        h_win = float(h_val) > float(a_val)
-                        a_win = float(a_val) > float(h_val)
-
-                    h_disp = f"<b>{h_str} 👈</b>" if h_win else h_str
-                    a_disp = f"<b>👉 {a_str}</b>" if a_win else a_str
-
-                    rows.append({
-                        "Category": cat,
-                        h_team: h_disp,
-                        a_team: a_disp
-                    })
-
-                df_matchup_detail = pd.DataFrame(rows)
-
-                # עיצוב ומרכוז הטבלה
-                styled_detail = (
-                    df_matchup_detail.style
-                    .hide(axis="index")
-                    .set_table_styles([
-                        {'selector': 'th', 'props': [('text-align', 'center !important'), ('vertical-align', 'middle !important'), ('font-weight', 'bold')]},
-                        {'selector': 'td', 'props': [('text-align', 'center !important'), ('vertical-align', 'middle !important')]}
-                    ])
-                )
-
-                st.write(styled_detail.to_html(escape=False), unsafe_allow_html=True)
-                st.markdown("<br>", unsafe_allow_html=True)
-
-        else:
-            st.info("No box scores found for current week.")
-
-        st.divider()
-
-        # ----------------------------------------------------
-        # טבלת Week Score Matrix
-        # ----------------------------------------------------
-        st.markdown("### 📊 Week Score Matrix (Category Wins per Team)")
-        df_week_scores = st.session_state.get("df_week_scores")
-
-        if df_week_scores is not None and not df_week_scores.empty:
-            styled_pivot = (
-                df_week_scores.style
-                .set_table_styles([
-                    {'selector': 'th', 'props': [('text-align', 'center !important'), ('vertical-align', 'middle !important'), ('font-weight', 'bold')]},
-                    {'selector': 'td', 'props': [('text-align', 'center !important'), ('vertical-align', 'middle !important')]}
-                ])
-            )
-            st.write(styled_pivot.to_html(escape=False), unsafe_allow_html=True)
-        else:
-            st.info("No score data available. Please click 'Load / Refresh Data' above.")
-
-    except Exception as e:
-        st.error(f"Error loading Live Matchup details: {e}")
-
-# endregion
-
+    render_records(st.session_state.get("projection_data", {}))
 
 
 # region no copyright
