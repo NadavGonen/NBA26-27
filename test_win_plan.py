@@ -1,7 +1,7 @@
 import unittest
 from types import SimpleNamespace as NS
 from datetime import datetime, timezone
-from win_plan import legal_lineup, shooting, objective, LOCAL_ZONE, game_time
+from win_plan import legal_lineup, shooting, objective, LOCAL_ZONE, game_time, has_remaining_game_today
 
 
 class WinPlanTests(unittest.TestCase):
@@ -29,6 +29,16 @@ class WinPlanTests(unittest.TestCase):
         player = NS(schedule={"27": {"date": utc}})
         self.assertEqual(game_time(player, 27), utc)
         self.assertIsNone(game_time(player, 28))
+
+    def test_only_current_scoring_day_future_games(self):
+        now = datetime(2026, 11, 15, 20, tzinfo=timezone.utc)
+        # 01:00 on Nov 16 in Israel is still the Nov 15 ESPN game slate.
+        game = datetime(2026, 11, 15, 23, tzinfo=timezone.utc)
+        player = NS(schedule={"27": {"date": game}})
+        self.assertTrue(has_remaining_game_today(player, 27, now))
+        self.assertFalse(has_remaining_game_today(player, 28, now))
+        self.assertFalse(has_remaining_game_today(player, 27, game))
+        self.assertFalse(has_remaining_game_today(NS(schedule={}), 27, now))
 
 
 if __name__ == "__main__":

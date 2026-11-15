@@ -1,17 +1,27 @@
 import os
+import time
+from html import escape
 import streamlit as st
+import streamlit.components.v1 as components
 import pandas as pd
 import altair as alt
 from espn_api.basketball import League
 import plotly.express as px
-from projections import load_projections
+from projections import load_projections, category_winner, category_score
 from power import calculate_roster_power
 from records_view import capture_records, render_records, short_name
 from win_plan import render_win_plan
+from roster_analysis import analyze_rosters, render_roster_analysis
+from trades import build_trade_model, render_trades
+from ui_theme import apply_background
+from ml_projections import run_ml, load_latest, active_model_stamp
+from injury_updates import check_injuries, latest_injuries, render_injuries, reported_out_today
+from player_records import load_player_records, render_player_records
 
 
 # --- PAGE CONFIG ---
 st.set_page_config(page_title="NBA Fantasy Dashboard 2026-27", layout="wide")
+apply_background()
 
 LEAGUE_ID = 258148190
 YEAR = 2027
@@ -26,7 +36,7 @@ def project_matchup(league, box, week, category_totals=None):
         note = "Current totals + current-season averages for remaining games in each day's ESPN active lineup."
         if result["warnings"]:
             note += " Partial estimate: " + "; ".join(result["warnings"])
-        return result["score"], note
+        return category_score(result["totals"]["home"], result["totals"]["away"]), note
     if week < int(league.currentMatchupPeriod):
         if category_totals is not None:
             category_totals.update(home=getattr(box, "home_stats", {}), away=getattr(box, "away_stats", {}))
@@ -73,13 +83,15 @@ def load_league_data():
 
         for player in getattr(team, "roster", []):
             stats = getattr(player, "stats", {})
-            stat_bucket = stats.get('2027_projected', {}) or stats.get('2027_total', {})
-            avg_stats = stat_bucket.get('avg', {}) if isinstance(stat_bucket, dict) else {}
+            fallback = stats.get(f'{league.year}_projected', {}).get('avg') or {}
+            season = stats.get(f'{league.year}_total', {}).get('avg') or {}
+            avg_stats = {**fallback, **{key: value for key, value in season.items() if value is not None}}
 
             player_rows.append({
                 "team_name": team.team_name,
                 "player_name": getattr(player, "name", "Unknown"),
                 "position": getattr(player, "position", "N/A"),
+                "lineup_slot": getattr(player, "lineupSlot", ""),
                 "injury_status": getattr(player, "injuryStatus", "ACTIVE"),
                 "PTS": avg_stats.get('PTS', 0.0),
                 "REB": avg_stats.get('REB', 0.0),
@@ -168,8 +180,11 @@ def load_league_data():
     df_team_scores = calculate_roster_power(league.teams, league.year)
 
     projection_data = load_projections(league)
+    projection_data["roster_analysis"] = analyze_rosters(league.teams, league.year)
+    projection_data["trade_model"] = build_trade_model(league.teams, league.year)
     projection_data["records"] = record_rows
     projection_data["record_errors"] = record_errors
+    projection_data["player_records"] = load_player_records(league, league.league_id, league.year, int(league.current_week))
     return df_teams, df_matchups, df_players, df_team_scores, current_week, df_week_scores, projection_data
 
 
@@ -199,11 +214,11 @@ if "df_teams" not in st.session_state:
 st.markdown("""
 <style>
 .dashboard-heading {text-align:center;font-size:clamp(28px,3.5vw,48px);font-weight:800;letter-spacing:-1px;margin:4px 0 22px;}
-.st-key-dashboard_refresh {width:230px;max-width:100%;margin:0 auto 18px;}
+.st-key-dashboard_refresh {width:900px;max-width:100%;margin:0 auto 18px;}
 [data-testid="stTabs"] [data-baseweb="tab-list"] {justify-content:center;gap:12px;border-bottom:none;padding:10px 4px 18px;}
-[data-testid="stTabs"] [data-baseweb="tab"] {height:54px;padding:0 30px;border-radius:14px;background:rgba(128,128,128,.08);border:1px solid rgba(128,128,128,.15);transition:background .15s;}
+[data-testid="stTabs"] [data-baseweb="tab"] {height:54px;padding:0 30px;border-radius:14px;background:#eef0f3;border:1px solid rgba(128,128,128,.15);transition:background .15s;}
 [data-testid="stTabs"] [data-baseweb="tab"] p {font-size:18px;font-weight:650;}
-[data-testid="stTabs"] [data-baseweb="tab"]:hover {background:rgba(128,128,128,.16);}
+[data-testid="stTabs"] [data-baseweb="tab"]:hover {background:#e2e6eb;}
 [data-testid="stTabs"] [data-baseweb="tab"][aria-selected="true"] {background:#26364b;color:#fff;border-color:#26364b;box-shadow:0 3px 10px #00000015;}
 [data-testid="stTabs"] [data-baseweb="tab-highlight"], [data-testid="stTabs"] [data-baseweb="tab-border"] {display:none;}
 @media(max-width:600px) {[data-testid="stTabs"] [data-baseweb="tab"] {padding:0 17px;}}
@@ -211,7 +226,15 @@ st.markdown("""
 <h1 class="dashboard-heading">NBA Fantasy Dashboard 2026-27</h1>
 """, unsafe_allow_html=True)
 with st.container(key="dashboard_refresh"):
-    if st.button("🔄 Load / Refresh Data", use_container_width=True):
+    identity_column, refresh_column, ml_column = st.columns([1.2, 1.6, 1.6], vertical_alignment="bottom")
+    with identity_column:
+        identity_picker = st.empty()
+    with refresh_column:
+        refresh_clicked = st.button("🔄 Load / Refresh Data", use_container_width=True)
+    with ml_column:
+        ml_clicked = st.button("Run ML Projections", use_container_width=True,
+                               help="Downloads free historical data, trains and evaluates the model. May take several minutes; later runs reuse downloaded data.")
+    if refresh_clicked:
         with st.spinner("Fetching data from ESPN API..."):
             df_t, df_m, df_p, df_s, curr_w, df_ws, projection_data = load_league_data()
             if df_t is not None and not df_t.empty:
@@ -225,6 +248,71 @@ with st.container(key="dashboard_refresh"):
             st.session_state["df_week_scores"] = df_ws
         st.success("Data loaded successfully!")
         st.rerun()
+
+injury_latest = latest_injuries()
+
+if ml_clicked:
+    ml_started = time.time()
+    ml_timer = st.empty()
+    try:
+        with st.status("Starting ML projections · This may take several minutes", expanded=True) as ml_status:
+            with ml_timer.container():
+                components.html(f"""
+<div id="elapsed" style="font:600 16px system-ui,sans-serif;color:#64748b;text-align:center;">ML running · 00:00</div>
+<script>
+const start={int(ml_started * 1000)};
+function update() {{
+ const elapsed=Math.max(0,Math.floor((Date.now()-start)/1000));
+ const hours=Math.floor(elapsed/3600);
+ const minutes=Math.floor(elapsed/60)%60;
+ const seconds=elapsed%60;
+ document.getElementById('elapsed').textContent='ML running · '+(hours?String(hours).padStart(2,'0')+':':'')+String(minutes).padStart(2,'0')+':'+String(seconds).padStart(2,'0');
+}}
+update(); setInterval(update,1000);
+</script>
+""", height=38)
+            league = build_league()
+            league.fetch_league()
+            payload = run_ml(league, progress=lambda message: ml_status.update(label=message))
+            updated = load_projections(league)
+            st.session_state.setdefault("projection_data", {}).update(updated)
+            ml_status.update(label="ML run complete", state="complete", expanded=False)
+        if payload["promoted"]:
+            st.success("ML projections passed historical tests and are active for the remaining matchup games.")
+        else:
+            st.info("ML run finished. Historical improvement was insufficient or coverage was incomplete; the existing averages remain active.")
+    except Exception as error:
+        st.error(f"ML run did not finish. Previous projections were preserved. {error}")
+    finally:
+        ml_elapsed = int(time.time() - ml_started)
+        ml_timer.empty()
+        st.caption(f"ML run time: {ml_elapsed // 60:02d}:{ml_elapsed % 60:02d}")
+
+ml_latest = load_latest()
+existing_projection = st.session_state.get("projection_data")
+if existing_projection:
+    try:
+        league = build_league()
+        expected_model_stamp = active_model_stamp(ml_latest, league)
+        expected_injury_stamp = (injury_latest or {}).get("checked_at", "")
+        if (existing_projection.get("ml_stamp", "") != expected_model_stamp or
+                existing_projection.get("injury_stamp", "") != expected_injury_stamp):
+            existing_projection.update(load_projections(league))
+    except Exception as error:
+        st.warning(f"Could not refresh the projection snapshot; previous data preserved. {error}")
+if ml_latest:
+    with st.expander("ML results"):
+        report = ml_latest["report"]
+        st.caption(f"Last run (UTC): {ml_latest['created_at']} · Matchup {ml_latest['week']} · {report['predicted_games']} game forecasts")
+        if report.get("duration_seconds") is not None:
+            elapsed = int(report["duration_seconds"])
+            st.caption(f"Run duration: {elapsed // 60:02d}:{elapsed % 60:02d}")
+        st.write("Historical test passed" if report["promoted"] else "Averages retained")
+        st.dataframe(pd.DataFrame(report["targets"]).round(3), hide_index=True, use_container_width=True)
+        st.dataframe(pd.DataFrame(report["weekly_targets"]).round(3), hide_index=True, use_container_width=True)
+        st.caption(report["forecast_origin"])
+        for limitation in report["limitations"]:
+            st.caption(limitation)
 
 if st.session_state["df_teams"] is None:
     try:
@@ -245,7 +333,50 @@ if st.session_state["df_teams"] is None:
 
 # region 2: APP TABS & VIEWS
 
-tabs = st.tabs(["Standing", "Roster", "Matchup", "Records"])
+def sync_user_team():
+    name = st.session_state["user_team_select"]
+    data = st.session_state["df_teams"]
+    tid = int(data.loc[data.team_name == name, "team_id"].iloc[0])
+    st.session_state["user_team_name"] = name
+    st.session_state["user_team_id"] = tid
+    st.session_state["roster_team"] = name
+    st.session_state["standing_selected_team"] = name
+    st.session_state["trade_yours"] = tid
+    st.session_state["injury_team_id"] = tid
+    st.session_state["records_scope"] = "My team"
+
+
+identity_data = st.session_state.get("df_teams")
+if identity_data is not None and not identity_data.empty:
+    identity_names = identity_data.team_name.tolist()
+    preferred = next((name for prefix in ("nadav", "alon") for name in identity_names
+                      if name.casefold().startswith(prefix)), identity_names[0])
+    if st.session_state.get("user_team_select") not in identity_names:
+        st.session_state["user_team_select"] = preferred
+        sync_user_team()
+    elif "user_team_name" not in st.session_state:
+        sync_user_team()
+    with identity_picker.container():
+        identity_label_column, identity_choice_column = st.columns([.7, 1.6], gap="small", vertical_alignment="center")
+        with identity_label_column:
+            st.markdown('<span style="white-space:nowrap;font-size:18px;font-weight:650;">My team:</span>', unsafe_allow_html=True)
+        with identity_choice_column:
+            st.selectbox("Your team", identity_names, key="user_team_select", on_change=sync_user_team,
+                         label_visibility="collapsed", format_func=short_name)
+    identity_color = st.session_state["TEAM_COLORS"].get(st.session_state["user_team_name"], "#26364b")
+    rgb = [int(identity_color[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+    linear_rgb = [value / 12.92 if value <= .04045 else ((value + .055) / 1.055) ** 2.4 for value in rgb]
+    luminance = sum(weight * value for weight, value in zip((.2126, .7152, .0722), linear_rgb))
+    active_text = "#162131" if luminance > .179 else "#ffffff"
+    st.markdown(f'''<style>
+.dashboard-heading {{color:{identity_color} !important;}}
+[data-testid="stTabs"] [data-baseweb="tab"][aria-selected="true"] {{
+    background:{identity_color} !important;border-color:{identity_color} !important;color:{active_text} !important;
+}}
+[data-testid="stTabs"] [data-baseweb="tab"][aria-selected="true"] p {{color:{active_text} !important;}}
+</style>''', unsafe_allow_html=True)
+
+tabs = st.tabs(["Standing", "Roster", "Matchup", "Trades", "Records", "Injuries"])
 
 # ------------------------------------------
 # region SUB-REGION: TAB 0 - STANDINGS
@@ -280,12 +411,30 @@ with tabs[0]:
         # הוספת כתר וכדורסל למקום הראשון
         if not df_sorted.empty:
             min_standing = df_sorted["standing"].min()
+            max_standing = df_sorted["standing"].max()
 
 
             def add_first_place_icon(row):
+                display_name = escape(row["team_name"])
+                if row["team_name"] == st.session_state.get("user_team_name"):
+                    color = team_colors.get(row["team_name"], "#26364b")
+                    display_name = f'<span style="color:{color};font-weight:700;">{display_name}</span>'
                 if row["standing"] == min_standing:
-                    return f"{row['team_name']} 👑 🏀"
-                return row["team_name"]
+                    return f"{display_name} 👑 🏀"
+                if row["standing"] == max_standing:
+                    poop_icon = (
+                        '<svg xmlns="http://www.w3.org/2000/svg" width="25" height="25" viewBox="0 0 32 32" '
+                        'style="vertical-align:middle;" role="img" aria-label="Last place">'
+                        '<path fill="#8b5435" d="M11 12C8 9 14 8 13 3c6 1 8 5 6 8 6-1 9 4 6 7 7 1 8 11 1 11H6c-7 0-6-10 1-11-3-3-1-6 4-6Z"/>'
+                        '<path fill="#a86b43" d="M11 12h9c4 0 5 3 2 4H9c-3-1-2-4 2-4ZM7 19h18c4 0 5 4 1 5H6c-3-1-3-4 1-5Z"/>'
+                        '<ellipse cx="12" cy="19" rx="3" ry="3.5" fill="white"/>'
+                        '<ellipse cx="21" cy="19" rx="3" ry="3.5" fill="white"/>'
+                        '<circle cx="12.5" cy="19.5" r="1.4" fill="#30231d"/>'
+                        '<circle cx="20.5" cy="19.5" r="1.4" fill="#30231d"/>'
+                        '<path d="M12 25q4 4 8 0" fill="none" stroke="#30231d" stroke-width="1.8" stroke-linecap="round"/></svg>'
+                    )
+                    return f"{display_name} {poop_icon}"
+                return display_name
 
 
             df_sorted["team_name"] = df_sorted.apply(add_first_place_icon, axis=1)
@@ -359,17 +508,18 @@ with tabs[0]:
                         selection = alt.selection_point(fields=['team_name'], name="team_select")
 
                         chart = alt.Chart(df_graph).mark_line(point=True).encode(
-                            x=alt.X('week:O', title='Week', axis=alt.Axis(labelAngle=0),
-                                    scale=alt.Scale(domain=list(range(0, curr_w + 1)))),
+                            x=alt.X('week:Q', title='Week', axis=alt.Axis(labelAngle=0, values=list(range(0, curr_w + 1)), format='d'),
+                                    scale=alt.Scale(domain=[0, max(1, curr_w)], nice=False, padding=0)),
                             y=alt.Y('wins:Q', title='Cumulative Category Wins', scale=alt.Scale(zero=True)),
                             color=alt.Color('team_name:N', scale=alt.Scale(domain=domain_teams, range=range_colors),
                                             legend=None),
                             opacity=alt.condition(selection, alt.value(1.0), alt.value(0.2)),
                             strokeWidth=alt.condition(selection, alt.value(4), alt.value(1.5)),
                             tooltip=['team_name', 'week', alt.Tooltip('wins:Q', title='Total Cat Wins')]
-                        ).add_params(selection).properties(height=380)
+                        ).add_params(selection).properties(height=380, background="#f7f8fa").configure_view(fill="#f7f8fa")
 
-                        event = st.altair_chart(chart, use_container_width=True, on_select="rerun")
+                        event = st.altair_chart(chart, use_container_width=True, on_select="rerun",
+                                               key=f"standing_history_{st.session_state.get('user_team_id', '')}")
 
                         if event and "selection" in event and "team_select" in event["selection"]:
                             points = event["selection"]["team_select"]
@@ -406,11 +556,11 @@ with tabs[0]:
             chart_height = max(440, n * 44 + 70)
             chart_layout = dict(
                 height=chart_height, showlegend=False, bargap=0.28,
-                font=dict(size=13), paper_bgcolor="rgba(0,0,0,0)",
-                plot_bgcolor="rgba(0,0,0,0)",
+                font=dict(size=13), paper_bgcolor="#f7f8fa",
+                plot_bgcolor="#f7f8fa",
             )
             with category_column:
-                st.markdown('<h3 style="text-align:center;font-size:24px;margin-bottom:12px;">Category strengths</h3>', unsafe_allow_html=True)
+                st.markdown('<h3 style="text-align:right;font-size:24px;margin-bottom:12px;padding-right:60px;">Category strengths</h3>', unsafe_allow_html=True)
                 category_fig = px.bar(category_data, x="Strength", y="Category", orientation="h", text="Label",
                                       category_orders={"Category": ordered},
                                       labels={"Strength": "Relative category strength (0-100)"},
@@ -424,7 +574,7 @@ with tabs[0]:
                 category_fig.update_xaxes(visible=False)
                 st.plotly_chart(category_fig, use_container_width=True, config={"displayModeBar": False})
             with power_column:
-                st.markdown('<h3 style="text-align:center;font-size:24px;margin-bottom:12px;">Overall league power</h3>', unsafe_allow_html=True)
+                st.markdown('<h3 style="text-align:left;font-size:24px;margin-bottom:12px;padding-left:60px;">Overall league power</h3>', unsafe_allow_html=True)
                 league_data = df_cat_scores.sort_values("power_score", ascending=False).copy()
                 league_data["Color"] = league_data.team_name.map(lambda name: team_hex if name == selected_team else "#a6a6a6")
                 league_data["Label"] = league_data.apply(lambda row: f"#{int(row.power_rank)} | {row.power_score:.1f}", axis=1)
@@ -461,12 +611,23 @@ with tabs[1]:
 
     if df_p is not None and not df_p.empty and df_t is not None:
         teams_list = df_t["team_name"].unique().tolist()
-        selected_team = st.selectbox("Select Team to View Roster:", teams_list)
+        st.markdown('<style>.st-key-roster_team_picker {width:380px;max-width:100%;}</style>',
+                    unsafe_allow_html=True)
+        with st.container(key="roster_team_picker"):
+            selected_team = st.selectbox("Select Team to View Roster:", teams_list, key="roster_team")
 
         if selected_team:
             cols_to_show = ["player_name", "position", "injury_status", "PTS", "REB", "AST", "STL", "BLK", "3PM", "FG%",
                             "FT%", "TO"]
             team_roster = df_p[df_p["team_name"] == selected_team][cols_to_show].copy()
+            if "lineup_slot" in df_p.columns:
+                roster_slots = df_p.loc[team_roster.index, "lineup_slot"]
+            else:
+                # Existing Streamlit sessions may predate the lineup_slot column.
+                league_team = next((t for t in build_league().teams if t.team_name == selected_team), None)
+                slot_map = {p.name: getattr(p, "lineupSlot", "") for p in league_team.roster} if league_team else {}
+                roster_slots = team_roster["player_name"].map(slot_map).fillna("")
+            ir_mask = roster_slots.isin(["IR", "IL", "IL+"])
 
             # 1. המרת עמודות הסטטיסטיקה למספריות
             stat_cols = ["PTS", "REB", "AST", "STL", "BLK", "3PM", "FG%", "FT%", "TO"]
@@ -542,14 +703,21 @@ with tabs[1]:
             # 3. פרמוט מדויק ל-2 ספרות עשרוניות בטבלה
             format_dict = {col: "{:.2f}" for col in stat_cols}
 
-            styled_roster = (
-                team_roster.style
-                .apply(lambda col: [highlight_stats(v, col.name) for v in col], axis=0)
-                .format(format_dict)
-            )
+            roster_heading_color = st.session_state["TEAM_COLORS"].get(selected_team, "#26364b")
+            st.markdown(f'<h3 style="color:{roster_heading_color};">Roster for: {escape(selected_team)}</h3>',
+                        unsafe_allow_html=True)
+            def show_roster_table(frame):
+                styled = frame.style.set_properties(**{"background-color": "#f7f8fa"}).apply(
+                    lambda col: [highlight_stats(v, col.name) for v in col], axis=0
+                ).format(format_dict)
+                st.dataframe(styled, use_container_width=True, hide_index=True,
+                             height=38 + len(frame) * 35 + 4)
 
-            st.markdown(f"### Roster for: {selected_team}")
-            st.dataframe(styled_roster, use_container_width=True, hide_index=True)
+            show_roster_table(team_roster[~ir_mask])
+            if ir_mask.any():
+                st.markdown("#### IR · Injured Reserve")
+                show_roster_table(team_roster[ir_mask])
+            render_roster_analysis(st.session_state.get("projection_data", {}).get("roster_analysis", {}).get(selected_team.strip()))
 
     else:
         st.info("Please load data first using the 'Load / Refresh Data' button at the top.")
@@ -607,7 +775,13 @@ with tabs[2]:
                         unsafe_allow_html=True)
             with matchup_column:
                 with st.container(key="matchup_game_picker"):
-                    selected_matchup_label = st.selectbox("Select Matchup", list(matchup_dict.keys()))
+                    preferred_team = st.session_state.get("user_team_name")
+                    matchup_labels = list(matchup_dict)
+                    preferred_index = next((i for i, label in enumerate(matchup_labels)
+                                            if preferred_team in (matchup_dict[label].home_team.team_name,
+                                                                  matchup_dict[label].away_team.team_name)), 0)
+                    selected_matchup_label = st.selectbox("Select Matchup", matchup_labels, index=preferred_index,
+                                                         key=f"matchup_choice_{selected_week}_{st.session_state.get('user_team_id', '')}")
 
             if selected_matchup_label:
                 box = matchup_dict[selected_matchup_label]
@@ -652,8 +826,9 @@ with tabs[2]:
                         available = h_value is not None and a_value is not None
                         h_value = float(h_value) if h_value is not None else None
                         a_value = float(a_value) if a_value is not None else None
-                        h_leads = available and (h_value < a_value if cat == "TO" else h_value > a_value)
-                        a_leads = available and (a_value < h_value if cat == "TO" else a_value > h_value)
+                        winner = category_winner(h_value, a_value, cat) if available else 0
+                        h_leads = winner == 1
+                        a_leads = winner == -1
 
                         def cell(value, leads, color):
                             text = "&mdash;" if value is None else (f"{value:.3f}" if cat in ("FG%", "FT%") else f"{value:,.1f}".removesuffix(".0"))
@@ -706,7 +881,52 @@ with tabs[2]:
 
 
 with tabs[3]:
+    render_trades(st.session_state.get("projection_data", {}).get("trade_model"))
+
+
+with tabs[4]:
     render_records(st.session_state.get("projection_data", {}))
+    render_player_records(st.session_state.get("projection_data", {}).get("player_records"))
+
+
+with tabs[5]:
+    st.markdown('<h2 style="text-align:center;">Injuries &amp; news</h2>', unsafe_allow_html=True)
+    st.markdown('<style>.st-key-injury_controls {width:650px;max-width:100%;margin:0 auto 20px;}</style>', unsafe_allow_html=True)
+    with st.container(key="injury_controls"):
+        injury_select_column, injury_refresh_column = st.columns([2, 1.25], gap="small", vertical_alignment="bottom")
+        with injury_select_column:
+            injury_picker_host = st.empty()
+        with injury_refresh_column:
+            injury_clicked = st.button("Refresh injury updates", key="injury_tab_refresh", use_container_width=True)
+    if injury_clicked:
+        try:
+            with st.spinner("Checking ESPN injury reports and player updates…"):
+                injury_payload = check_injuries()
+                league = build_league()
+                league.fetch_league()
+                for team in league.teams:
+                    for player in team.roster:
+                        if reported_out_today(injury_payload, league, player.playerId, league.current_week):
+                            player.injuryStatus = "OUT"
+                st.session_state.setdefault("projection_data", {}).update(load_projections(league))
+                st.session_state["projection_data"]["trade_model"] = build_trade_model(league.teams, league.year)
+                roster_data = st.session_state.get("df_players")
+                if roster_data is not None:
+                    injury_statuses = {(t.team_name, p.name): p.injuryStatus for t in league.teams for p in t.roster}
+                    roster_data["injury_status"] = roster_data.apply(
+                        lambda row: injury_statuses.get((row["team_name"], row["player_name"]), row["injury_status"]), axis=1)
+            st.rerun()
+        except Exception as error:
+            st.warning(f"Injury update failed; previous data preserved. {error}")
+
+    current_injuries = latest_injuries()
+    if current_injuries:
+        try:
+            render_injuries(build_league(), current_injuries, selection_host=injury_picker_host)
+        except Exception as error:
+            st.warning(f"Injury reports could not be displayed: {error}")
+    else:
+        st.info("Refresh injury updates to load ESPN reports and player news.")
 
 
 # region no copyright

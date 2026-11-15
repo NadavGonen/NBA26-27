@@ -7,6 +7,24 @@ COUNTS = ("PTS", "REB", "AST", "STL", "BLK", "3PM", "TO", "FGM", "FGA", "FTM", "
 BENCH = {"BE", "BN", "IR", "IL", "IL+", "FA"}
 
 
+def category_winner(home, away, category):
+    """Compare at the same precision shown in the matchup table; 0 is a tie."""
+    if home is None or away is None:
+        return 0
+    precision = 3 if category in ("FG%", "FT%") else 1
+    home, away = float(f"{home:.{precision}f}"), float(f"{away:.{precision}f}")
+    if home == away:
+        return 0
+    return 1 if (home < away if category == "TO" else home > away) else -1
+
+
+def category_score(home, away):
+    if any(number(stats, cat) is None for stats in (home, away) for cat in CATEGORIES):
+        return None
+    winners = [category_winner(number(home, cat), number(away, cat), cat) for cat in CATEGORIES]
+    return winners.count(1), winners.count(-1)
+
+
 def number(stats, key):
     value = stats.get(key)
     value = value.get("value") if isinstance(value, dict) else value
@@ -37,6 +55,10 @@ def averages(player, year):
 
 
 def load_projections(league):
+    from ml_projections import load_latest, game_projection, active_model_stamp
+    from injury_updates import latest_injuries, reported_out_today
+    ml_payload = load_latest()
+    injury_payload = latest_injuries()
     week = int(league.currentMatchupPeriod)
     today = int(league.current_week)
     now = datetime.now(timezone.utc)
@@ -81,6 +103,13 @@ def load_projections(league):
                     if date is None or date.timestamp() <= now.timestamp():
                         continue
                     avg, source = averages(player, league.year)
+                    prediction = game_projection(ml_payload, league, player.playerId, day)
+                    if prediction is not None:
+                        avg = {key: prediction[key] for key in COUNTS}
+                        source = "Validated ML / baseline blend"
+                    if (day == today and getattr(player, "injuryStatus", "") in ("OUT", "INJURED_RESERVE", "SUSPENDED", "SUSPENSION")) or reported_out_today(injury_payload, league, player.playerId, day):
+                        avg = dict.fromkeys(COUNTS, 0.0)
+                        source = "Unavailable today"
                     total = additions.setdefault(team.team_id, dict.fromkeys(COUNTS, 0.0))
                     for key in COUNTS:
                         total[key] += avg[key]
@@ -108,13 +137,9 @@ def load_projections(league):
                 else:
                     final[percent] = number(actual, percent) if not extra[attempts] else None
             totals[side] = final
-        wins = [0, 0]
-        complete = all(totals[side].get(cat) is not None for side in totals for cat in CATEGORIES)
-        for cat in CATEGORIES:
-            h, a = totals["home"][cat], totals["away"][cat]
-            if h is not None and a is not None and not math.isclose(h, a, abs_tol=1e-8):
-                wins[0 if (h < a if cat == "TO" else h > a) else 1] += 1
         key = (week, box.home_team.team_id, box.away_team.team_id)
-        results[key] = {"totals": totals, "score": tuple(wins) if complete else None,
+        results[key] = {"totals": totals, "score": category_score(totals["home"], totals["away"]),
                         "warnings": sorted(set(warnings))}
-    return {"results": results, "players": rows, "loaded_at": now.isoformat(), "week": week}
+    return {"results": results, "players": rows, "loaded_at": now.isoformat(), "week": week,
+            "ml_stamp": active_model_stamp(ml_payload, league),
+            "injury_stamp": (injury_payload or {}).get("checked_at", "")}

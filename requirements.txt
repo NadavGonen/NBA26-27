@@ -3,3 +3,6 @@ pandas
 plotly
 espn-api
 tzdata
+numpy
+scikit-learn
+joblib

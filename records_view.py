@@ -61,14 +61,23 @@ def render_records(snapshot):
 .records-section {text-align:center;font-size:23px;margin:24px 0 20px;}
 </style>
 """, unsafe_allow_html=True)
+    user_team = st.session_state.get("user_team_name")
+    scope = st.radio("Records scope", ["My team", "League"], horizontal=True, key="records_scope") if user_team else "League"
     rows = snapshot.get("records", [])
     if not rows:
         st.info("Load / Refresh Data to display records from completed matchups.")
         return
     df = pd.DataFrame(rows)
+    if scope == "My team":
+        df = df[df.Team == user_team].copy()
+        if df.empty:
+            st.info("No completed team records yet.")
+            return
+    title = f"{short_name(user_team)} · Team Records" if scope == "My team" else "Season Records"
+    matchup_count = len(df) if scope == "My team" else len(df) // 2
     st.markdown(f'<div class="records-hero"><div class="eyebrow">2026–27 · THE RECORD BOOK</div>'
-                f'<h2>Season Records</h2><p>{df.Week.nunique()} completed matchup weeks · '
-                f'{len(df) // 2} matchups · Shared records include every holder</p></div>', unsafe_allow_html=True)
+                f'<h2>{escape(title)}</h2><p>{df.Week.nunique()} completed matchup weeks · '
+                f'{matchup_count} matchups · Shared records include every holder</p></div>', unsafe_allow_html=True)
     if snapshot.get("record_errors"):
         st.warning("Some weeks could not be loaded: " + ", ".join(map(str, snapshot["record_errors"])))
 
