@@ -1,1 +1,7 @@
 py -m streamlit run App.py
+
+
+
+git add .
+git commit -m "Update dashboard"
+git push
