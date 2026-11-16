@@ -1,6 +1,7 @@
 """Daily lineup projections, calculated once when dashboard data is loaded."""
 from datetime import datetime, timezone
 import math
+from zoneinfo import ZoneInfo
 
 CATEGORIES = ("PTS", "REB", "AST", "STL", "BLK", "3PM", "FG%", "FT%", "TO")
 COUNTS = ("PTS", "REB", "AST", "STL", "BLK", "3PM", "TO", "FGM", "FGA", "FTM", "FTA")
@@ -64,7 +65,7 @@ def load_projections(league):
     now = datetime.now(timezone.utc)
     boxes = league.box_scores(week)
     players = {p.playerId: p for team in league.teams for p in team.roster}
-    periods = sorted(int(day) for day in league.matchup_ids.get(week, []))
+    periods = remaining_matchup_periods(league, week)
     rows, issues, additions = [], [], {}
     for day in periods:
         if day < today:
@@ -141,5 +142,31 @@ def load_projections(league):
         results[key] = {"totals": totals, "score": category_score(totals["home"], totals["away"]),
                         "warnings": sorted(set(warnings))}
     return {"results": results, "players": rows, "loaded_at": now.isoformat(), "week": week,
+            "days_remaining": sum(day >= today for day in periods),
             "ml_stamp": active_model_stamp(ml_payload, league),
             "injury_stamp": (injury_payload or {}).get("checked_at", "")}
+
+
+def remaining_matchup_periods(league, week):
+    """ESPN's score map contains elapsed days only; extend to the final Sunday.
+
+    League settings map each matchup to one or more Monday–Sunday NBA weeks.
+    Schedule timestamps identify the US game date, including games after midnight
+    in the user's local timezone.
+    """
+    observed = sorted(int(day) for day in league.matchup_ids.get(week, []))
+    if not observed:
+        return []
+    anchor = observed[0]
+    for team in league.teams:
+        for player in team.roster:
+            schedule = getattr(player, "schedule", {}) or {}
+            date = schedule.get(str(anchor), schedule.get(anchor, {})).get("date")
+            if date is None:
+                continue
+            game_date = datetime.fromtimestamp(date.timestamp(), ZoneInfo("America/New_York"))
+            settings = getattr(league, "settings", None)
+            weeks = getattr(settings, "matchup_periods", {}).get(str(week), [week])
+            last = anchor + (6 - game_date.weekday()) + 7 * (len(weeks) - 1)
+            return list(range(anchor, max(last, observed[-1]) + 1))
+    raise ValueError("Cannot determine full matchup dates from NBA schedules")

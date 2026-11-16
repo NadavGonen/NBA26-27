@@ -58,94 +58,88 @@ def render_records(snapshot):
 .record-number {font-size:40px;line-height:1.2;font-weight:800;margin:14px 0 12px;letter-spacing:-1px;}
 .record-holder {font-size:14px;font-weight:650;line-height:1.8;overflow-wrap:anywhere;}
 .record-meta {font-size:12px;opacity:.6;font-weight:400;}
+:is(.st-key-category_highs_row,.st-key-category_lows_row) .record-card {padding:14px 6px;min-height:0;}
+:is(.st-key-category_highs_row,.st-key-category_lows_row) .record-label {font-size:16px;letter-spacing:.5px;}
+:is(.st-key-category_highs_row,.st-key-category_lows_row) .record-number {font-size:36px;margin:6px 0 10px;}
+:is(.st-key-category_highs_row,.st-key-category_lows_row) .record-holder {font-size:14px;}
+:is(.st-key-category_highs_row,.st-key-category_lows_row) .record-meta {font-size:12px;}
 .records-section {text-align:center;font-size:23px;margin:24px 0 20px;}
 </style>
 """, unsafe_allow_html=True)
-    user_team = st.session_state.get("user_team_name")
-    scope = st.radio("Records scope", ["My team", "League"], horizontal=True, key="records_scope") if user_team else "League"
     rows = snapshot.get("records", [])
     if not rows:
         st.info("Load / Refresh Data to display records from completed matchups.")
         return
     df = pd.DataFrame(rows)
-    if scope == "My team":
-        df = df[df.Team == user_team].copy()
-        if df.empty:
-            st.info("No completed team records yet.")
-            return
-    title = f"{short_name(user_team)} · Team Records" if scope == "My team" else "Season Records"
-    matchup_count = len(df) if scope == "My team" else len(df) // 2
+    title = "Season Records"
     st.markdown(f'<div class="records-hero"><div class="eyebrow">2026–27 · THE RECORD BOOK</div>'
-                f'<h2>{escape(title)}</h2><p>{df.Week.nunique()} completed matchup weeks · '
-                f'{matchup_count} matchups · Shared records include every holder</p></div>', unsafe_allow_html=True)
+                f'<h2>{escape(title)}</h2></div>', unsafe_allow_html=True)
     if snapshot.get("record_errors"):
         st.warning("Some weeks could not be loaded: " + ", ".join(map(str, snapshot["record_errors"])))
 
     def holders(data, include_score=False):
         parts = []
+        colors = st.session_state.get("TEAM_COLORS", {})
+        def colored_team(name):
+            color = escape(colors.get(name, "inherit"), quote=True)
+            return f'<span style="color:{color};font-size:14px;font-weight:700;">{escape(short_name(name))}</span>'
         for _, row in data.sort_values(["Week", "Team"]).iterrows():
             score = f" · {int(row.Wins)}–{int(row.Losses)}" if include_score else ""
-            parts.append(f'{escape(short_name(row.Team))}<span class="record-meta"> · Week {int(row.Week)}'
-                         f' vs {escape(short_name(row.Opponent))}{score}</span>')
-        return "<br>".join(parts)
+            parts.append(f'<div class="record-meta">Week {int(row.Week)}{score}</div>'
+                         f'<div style="font-size:14px;font-weight:400;">{colored_team(row.Team)}'
+                         f' vs {colored_team(row.Opponent)}</div>')
+        return '<div style="height:6px;"></div>'.join(parts)
 
     def card(label, value, details, gold=False):
         st.markdown(f'<div class="record-card {"gold" if gold else ""}">'
                     f'<div class="record-label">{escape(label)}</div><div class="record-number">{escape(value)}</div>'
                     f'<div class="record-holder">{details}</div></div>', unsafe_allow_html=True)
 
-    first, third = st.columns(2)
-    df["Margin"] = df.Wins - df.Losses
-    with first:
-        winners = df[df.Margin > 0]
-        if not winners.empty:
-            record = winners[winners.Margin == winners.Margin.max()]
-            card("Biggest victory", f"{int(record.Wins.iloc[0])}-{int(record.Losses.iloc[0])}", holders(record, True), True)
-        else:
-            card("Biggest victory", "No wins yet", "All completed matchups are tied", True)
-    with third:
-        streaks = []
-        for team, history in df.groupby("Team"):
-            streak = 0
-            last_week = None
-            for _, row in history.sort_values("Week").iterrows():
-                if last_week is not None and row.Week != last_week + 1:
-                    streak = 0
-                streak = streak + 1 if row.Margin > 0 else 0
-                if streak:
-                    streaks.append((streak, team, int(row.Week - streak + 1), int(row.Week)))
-                last_week = row.Week
-        if streaks:
-            best = max(item[0] for item in streaks)
-            details = "<br>".join(f'{escape(short_name(team))}<span class="record-meta"> · Weeks {start}–{end}</span>'
-                                  for length, team, start, end in streaks if length == best)
-            card("Longest winning streak", f"{best} matchups", details, True)
-        else:
-            card("Longest winning streak", "0", "No completed matchup wins", True)
-
-    st.markdown('<h3 class="records-section">Category Highs</h3>', unsafe_allow_html=True)
-    for offset in range(0, 9, 4):
-        columns = st.columns(4)
-        for column, (cat, label) in zip(columns, list(CATEGORIES.items())[offset:offset + 4]):
-            with column:
-                valid = df[df[cat].notna()]
-                if cat in ("FG%", "FT%"):
-                    valid = valid[valid["FGA" if cat == "FG%" else "FTA"] > 0]
-                if valid.empty:
-                    card(f"{cat} · {label}", "—", "No recorded data")
-                    continue
-                best = valid[cat].min() if cat == "TO" else valid[cat].max()
-                record = valid[(valid[cat] - best).abs() < 1e-8]
-                card(f"{cat} · {label}", display_value(best, cat), holders(record))
-
-    with st.expander("Record leaderboard"):
-        category = st.selectbox("Category", list(CATEGORIES), key="records_category")
-        table = df[df[category].notna()].copy()
+    def category_data(category):
+        valid = df[df[category].notna()].copy()
         if category in ("FG%", "FT%"):
-            table = table[table["FGA" if category == "FG%" else "FTA"] > 0]
-        table["Rank"] = table[category].rank(ascending=category == "TO", method="min").astype(int)
-        table = table[table.Rank <= 5].sort_values(["Rank", "Week"])
-        table["Team"] = table.Team.map(short_name)
-        table["Opponent"] = table.Opponent.map(short_name)
-        table["Record"] = table[category].map(lambda value: display_value(value, category))
-        st.dataframe(table[["Rank", "Team", "Record", "Week", "Opponent"]], hide_index=True, use_container_width=True)
+            valid = valid[valid["FGA" if category == "FG%" else "FTA"] > 0]
+        return valid
+
+    for negative, heading, key in ((False, "Category Highs", "category_highs_row"),
+                                   (True, "Category Lows", "category_lows_row")):
+        st.markdown(f'<h3 class="records-section">{heading}</h3>', unsafe_allow_html=True)
+        with st.container(key=key):
+            columns = st.columns(len(CATEGORIES), gap="small")
+            for column, cat in zip(columns, CATEGORIES):
+                with column:
+                    valid = category_data(cat)
+                    if valid.empty:
+                        card(cat, "—", "No recorded data")
+                        continue
+                    lowest = (cat == "TO") != negative
+                    value = valid[cat].min() if lowest else valid[cat].max()
+                    record = valid[(valid[cat] - value).abs() < 1e-8]
+                    card(cat, display_value(value, cat), holders(record))
+
+    positive_column, negative_column = st.columns(2, gap="medium")
+    for column, negative in ((positive_column, False), (negative_column, True)):
+        with column:
+            with st.expander("Negative record leaderboard" if negative else "Positive record leaderboard", expanded=True):
+                picker_key = "negative_record_picker" if negative else "positive_record_picker"
+                st.markdown(f'''<style>
+.st-key-{picker_key} {{width:110px;max-width:100%;margin-inline:auto;}}
+.st-key-{picker_key} label {{justify-content:center;}}
+.st-key-{picker_key} [data-baseweb="select"] {{text-align:center;}}
+</style>''', unsafe_allow_html=True)
+                with st.container(key=picker_key):
+                    category = st.selectbox("Category", list(CATEGORIES),
+                                            key="records_negative_category" if negative else "records_category")
+                table = category_data(category)
+                table["Rank"] = table[category].rank(ascending=(category == "TO") != negative, method="min").astype(int)
+                table = table[table.Rank <= 5].sort_values(["Rank", "Week"])
+                table["Team"] = table.Team.map(short_name)
+                table["Opponent"] = table.Opponent.map(short_name)
+                table["Record"] = table[category].map(lambda value: display_value(value, category))
+                styled = (table[["Rank", "Team", "Record", "Week", "Opponent"]].style
+                          .hide(axis="index").format(escape="html")
+                          .set_table_attributes('style="width:100%;border-collapse:collapse;margin:0 auto;"')
+                          .set_table_styles([{"selector": "th, td", "props": [
+                              ("text-align", "center"), ("padding", "8px"),
+                              ("border", "1px solid #cbd5e1"), ("font-size", "13px")]}]))
+                st.markdown('<div style="overflow-x:auto;">' + styled.to_html() + '</div>', unsafe_allow_html=True)

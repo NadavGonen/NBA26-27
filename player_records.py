@@ -83,29 +83,35 @@ def render_player_records(payload):
     if payload.get("failed_days"):
         st.warning("Some scoring days are missing: " + ", ".join(map(str, payload["failed_days"])))
     df = pd.DataFrame(payload["rows"])
-    if st.session_state.get("records_scope") == "My team" and st.session_state.get("user_team_name"):
-        df = df[df.Team == st.session_state["user_team_name"]]
-        if df.empty:
-            st.info("No completed active player games for your team yet.")
-            return
     items = list(CATEGORIES.items())
-    for offset in range(0, len(items), 4):
-        columns = st.columns(4)
-        for col, (cat, label) in zip(columns, items[offset:offset + 4]):
+    st.markdown('''<style>
+.st-key-player_records_row .record-card {padding:14px 6px;min-height:260px;}
+.st-key-player_records_row .record-label {font-size:12px;letter-spacing:.5px;}
+.st-key-player_records_row .record-number {font-size:30px;margin:8px 0;}
+.st-key-player_records_row .record-holder {font-size:12px;}
+.st-key-player_records_row .record-meta {font-size:10px;}
+</style>''', unsafe_allow_html=True)
+    with st.container(key="player_records_row"):
+        columns = st.columns(len(items), gap="small")
+        for col, (cat, label) in zip(columns, items):
             with col:
                 valid = df[df[cat].notna()]
+                record_key = cat
                 if cat == "FG%":
-                    valid = valid[valid.FGA >= 5]
-                    label = "Field goal accuracy · 5+ attempts"
+                    valid = valid[(valid.FGA > 0) & ((valid.FGM - valid.FGA).abs() < 1e-7)]
+                    record_key = "FGM"
+                    label = "Most makes · 100% FG"
                 elif cat == "FT%":
-                    valid = valid[valid.FTA >= 3]
-                    label = "Free throw accuracy · 3+ attempts"
+                    valid = valid[(valid.FTA > 0) & ((valid.FTM - valid.FTA).abs() < 1e-7)]
+                    record_key = "FTM"
+                    label = "Most makes · 100% FT"
                 elif cat == "TO":
                     label = "Most turnovers"
                 if valid.empty:
                     continue
-                best = valid[cat].max()
-                holders = valid[(valid[cat] - best).abs() < 1e-7].sort_values(["Day", "Player"])
+                best = valid[record_key].max()
+                holders = valid[(valid[record_key] - best).abs() < 1e-7].sort_values(["Day", "Player"])
+                record_value = f"{int(best)}/{int(best)}" if cat in ("FG%", "FT%") else display_value(best, cat)
                 def detail(row):
                     return (f'<div class="record-holder">{escape(row.Player)}</div><div class="record-meta">'
                             f'{escape(short_name(row.Team))} · {row.Date} · Week {int(row.Week)}</div>')
@@ -114,7 +120,7 @@ def render_player_records(payload):
                 st.markdown(f'<div class="record-card"><div class="record-label">{cat} · {escape(label)}</div>'
                             f'<img src="https://a.espncdn.com/i/headshots/nba/players/full/{int(leader.player_id)}.png" '
                             f'alt="{escape(leader.Player, quote=True)}" loading="lazy" style="width:90px;height:65px;object-fit:contain;margin-top:10px;">'
-                            f'<div class="record-number">{display_value(best, cat)}</div>{details}</div>', unsafe_allow_html=True)
+                            f'<div class="record-number">{record_value}</div>{details}</div>', unsafe_allow_html=True)
                 if len(holders) > 3:
                     with st.expander(f"All {len(holders)} shared records"):
                         table = holders[["Player", "Team", "Date", "Week"]].copy()

@@ -4,7 +4,7 @@ import math
 import pandas as pd
 import streamlit as st
 from projections import averages, COUNTS
-from power import CATEGORIES, calculate_roster_power
+from power import CATEGORIES, calculate_roster_power, excluded_from_power
 
 
 def team_values(values):
@@ -38,8 +38,8 @@ def analyze_rosters(teams, year):
         usable, excluded = [], []
         for player in team.roster:
             avg, source = averages(player, year)
-            if getattr(player, "lineupSlot", "") in ("IR", "IL", "IL+"):
-                excluded.append(f"{player.name} (IR)")
+            if excluded_from_power(player):
+                excluded.append(f"{player.name} (OUT / IR)")
             elif "Missing" in source:
                 excluded.append(f"{player.name} (missing averages)")
             else:

@@ -7,16 +7,17 @@ import pandas as pd
 import altair as alt
 from espn_api.basketball import League
 import plotly.express as px
-from projections import load_projections, category_winner, category_score
+from projections import load_projections, category_winner, category_score, remaining_matchup_periods
 from power import calculate_roster_power
 from records_view import capture_records, render_records, short_name
 from win_plan import render_win_plan
 from roster_analysis import analyze_rosters, render_roster_analysis
 from trades import build_trade_model, render_trades
 from ui_theme import apply_background
-from ml_projections import run_ml, load_latest, active_model_stamp
+from ml_projections import load_latest, active_model_stamp
 from injury_updates import check_injuries, latest_injuries, render_injuries, reported_out_today
 from player_records import load_player_records, render_player_records
+from forecast_review import save_daily_forecasts, save_white_thomas_forecasts, render_forecast_review
 
 
 # --- PAGE CONFIG ---
@@ -214,7 +215,7 @@ if "df_teams" not in st.session_state:
 st.markdown("""
 <style>
 .dashboard-heading {text-align:center;font-size:clamp(28px,3.5vw,48px);font-weight:800;letter-spacing:-1px;margin:4px 0 22px;}
-.st-key-dashboard_refresh {width:900px;max-width:100%;margin:0 auto 18px;}
+.st-key-dashboard_refresh {width:580px;max-width:100%;margin:0 auto 18px;}
 [data-testid="stTabs"] [data-baseweb="tab-list"] {justify-content:center;gap:12px;border-bottom:none;padding:10px 4px 18px;}
 [data-testid="stTabs"] [data-baseweb="tab"] {height:54px;padding:0 30px;border-radius:14px;background:#eef0f3;border:1px solid rgba(128,128,128,.15);transition:background .15s;}
 [data-testid="stTabs"] [data-baseweb="tab"] p {font-size:18px;font-weight:650;}
@@ -226,14 +227,11 @@ st.markdown("""
 <h1 class="dashboard-heading">NBA Fantasy Dashboard 2026-27</h1>
 """, unsafe_allow_html=True)
 with st.container(key="dashboard_refresh"):
-    identity_column, refresh_column, ml_column = st.columns([1.2, 1.6, 1.6], vertical_alignment="bottom")
+    identity_column, refresh_column = st.columns([1.2, 1.6], vertical_alignment="bottom")
     with identity_column:
         identity_picker = st.empty()
     with refresh_column:
-        refresh_clicked = st.button("🔄 Load / Refresh Data", use_container_width=True)
-    with ml_column:
-        ml_clicked = st.button("Run ML Projections", use_container_width=True,
-                               help="Downloads free historical data, trains and evaluates the model. May take several minutes; later runs reuse downloaded data.")
+        refresh_clicked = st.button("Refresh data", icon=":material/refresh:", key="refresh_data", use_container_width=True)
     if refresh_clicked:
         with st.spinner("Fetching data from ESPN API..."):
             df_t, df_m, df_p, df_s, curr_w, df_ws, projection_data = load_league_data()
@@ -251,43 +249,6 @@ with st.container(key="dashboard_refresh"):
 
 injury_latest = latest_injuries()
 
-if ml_clicked:
-    ml_started = time.time()
-    ml_timer = st.empty()
-    try:
-        with st.status("Starting ML projections · This may take several minutes", expanded=True) as ml_status:
-            with ml_timer.container():
-                components.html(f"""
-<div id="elapsed" style="font:600 16px system-ui,sans-serif;color:#64748b;text-align:center;">ML running · 00:00</div>
-<script>
-const start={int(ml_started * 1000)};
-function update() {{
- const elapsed=Math.max(0,Math.floor((Date.now()-start)/1000));
- const hours=Math.floor(elapsed/3600);
- const minutes=Math.floor(elapsed/60)%60;
- const seconds=elapsed%60;
- document.getElementById('elapsed').textContent='ML running · '+(hours?String(hours).padStart(2,'0')+':':'')+String(minutes).padStart(2,'0')+':'+String(seconds).padStart(2,'0');
-}}
-update(); setInterval(update,1000);
-</script>
-""", height=38)
-            league = build_league()
-            league.fetch_league()
-            payload = run_ml(league, progress=lambda message: ml_status.update(label=message))
-            updated = load_projections(league)
-            st.session_state.setdefault("projection_data", {}).update(updated)
-            ml_status.update(label="ML run complete", state="complete", expanded=False)
-        if payload["promoted"]:
-            st.success("ML projections passed historical tests and are active for the remaining matchup games.")
-        else:
-            st.info("ML run finished. Historical improvement was insufficient or coverage was incomplete; the existing averages remain active.")
-    except Exception as error:
-        st.error(f"ML run did not finish. Previous projections were preserved. {error}")
-    finally:
-        ml_elapsed = int(time.time() - ml_started)
-        ml_timer.empty()
-        st.caption(f"ML run time: {ml_elapsed // 60:02d}:{ml_elapsed % 60:02d}")
-
 ml_latest = load_latest()
 existing_projection = st.session_state.get("projection_data")
 if existing_projection:
@@ -300,20 +261,6 @@ if existing_projection:
             existing_projection.update(load_projections(league))
     except Exception as error:
         st.warning(f"Could not refresh the projection snapshot; previous data preserved. {error}")
-if ml_latest:
-    with st.expander("ML results"):
-        report = ml_latest["report"]
-        st.caption(f"Last run (UTC): {ml_latest['created_at']} · Matchup {ml_latest['week']} · {report['predicted_games']} game forecasts")
-        if report.get("duration_seconds") is not None:
-            elapsed = int(report["duration_seconds"])
-            st.caption(f"Run duration: {elapsed // 60:02d}:{elapsed % 60:02d}")
-        st.write("Historical test passed" if report["promoted"] else "Averages retained")
-        st.dataframe(pd.DataFrame(report["targets"]).round(3), hide_index=True, use_container_width=True)
-        st.dataframe(pd.DataFrame(report["weekly_targets"]).round(3), hide_index=True, use_container_width=True)
-        st.caption(report["forecast_origin"])
-        for limitation in report["limitations"]:
-            st.caption(limitation)
-
 if st.session_state["df_teams"] is None:
     try:
         df_t, df_m, df_p, df_s, curr_w, df_ws, projection_data = load_league_data()
@@ -370,13 +317,23 @@ if identity_data is not None and not identity_data.empty:
     active_text = "#162131" if luminance > .179 else "#ffffff"
     st.markdown(f'''<style>
 .dashboard-heading {{color:{identity_color} !important;}}
+.st-key-refresh_data button {{background:{identity_color};color:{active_text};border:0;border-radius:12px;min-height:44px;font-weight:700;box-shadow:0 3px 10px #00000015;}}
+.st-key-refresh_data button p {{color:{active_text} !important;background:transparent !important;box-shadow:none !important;font-weight:700;}}
+.st-key-refresh_data button:hover {{filter:brightness(.95);}}
 [data-testid="stTabs"] [data-baseweb="tab"][aria-selected="true"] {{
     background:{identity_color} !important;border-color:{identity_color} !important;color:{active_text} !important;
 }}
 [data-testid="stTabs"] [data-baseweb="tab"][aria-selected="true"] p {{color:{active_text} !important;}}
 </style>''', unsafe_allow_html=True)
 
-tabs = st.tabs(["Standing", "Roster", "Matchup", "Trades", "Records", "Injuries"])
+snapshot_to_track = st.session_state.get("projection_data")
+if snapshot_to_track:
+    try:
+        save_daily_forecasts(snapshot_to_track, LEAGUE_ID, YEAR, int(build_league().current_week))
+        save_white_thomas_forecasts(build_league())
+    except (OSError, ValueError, KeyError) as error:
+        st.warning(f"Forecast history could not be saved: {error}")
+tabs = st.tabs(["Standing", "Roster", "Matchup", "Trades", "Records", "Injuries", "Forecast accuracy"])
 
 # ------------------------------------------
 # region SUB-REGION: TAB 0 - STANDINGS
@@ -465,7 +422,7 @@ with tabs[0]:
         teams_list = df_teams_raw["team_name"].unique().tolist()
 
         # חלוקה לעמודות
-        col_left, col_right = st.columns([2, 3], gap="small")
+        col_left, col_right = st.columns([1.3, 3], gap="small")
 
         with col_left:
             st.markdown("<h3 style='text-align: center;'>Teams Table Regular Season</h3>", unsafe_allow_html=True)
@@ -703,20 +660,43 @@ with tabs[1]:
             # 3. פרמוט מדויק ל-2 ספרות עשרוניות בטבלה
             format_dict = {col: "{:.2f}" for col in stat_cols}
 
-            roster_heading_color = st.session_state["TEAM_COLORS"].get(selected_team, "#26364b")
-            st.markdown(f'<h3 style="color:{roster_heading_color};">Roster for: {escape(selected_team)}</h3>',
+            roster_heading_color = st.session_state["TEAM_COLORS"].get(selected_team, "#000")
+            st.markdown(f'<h3 style="color:#000;">Roster for: <span style="color:{roster_heading_color};">{escape(selected_team)}</span></h3>',
                         unsafe_allow_html=True)
-            def show_roster_table(frame):
-                styled = frame.style.set_properties(**{"background-color": "#f7f8fa"}).apply(
+            def show_roster_table(frame, table_key="roster_table"):
+                styled = frame.style.set_properties(**{"background-color": "#f7f8fa", "text-align": "center"}).apply(
                     lambda col: [highlight_stats(v, col.name) for v in col], axis=0
-                ).format(format_dict)
-                st.dataframe(styled, use_container_width=True, hide_index=True,
-                             height=38 + len(frame) * 35 + 4)
+                ).format(format_dict).hide(axis="index").set_table_attributes(
+                    'style="width:100%;border-collapse:collapse;"'
+                ).set_table_styles([{"selector": "th, td", "props": [
+                    ("text-align", "center"), ("padding", "7px 8px"),
+                    ("font-size", "13px"), ("border", "1px solid #dce1e8")]}])
+                st.markdown('<style>.st-key-roster_table,.st-key-roster_ir_table {max-width:1100px;margin-left:0;margin-right:auto;}</style>', unsafe_allow_html=True)
+                with st.container(key=table_key):
+                    st.markdown('<div style="overflow-x:auto;">' + styled.to_html() + '</div>', unsafe_allow_html=True)
 
-            show_roster_table(team_roster[~ir_mask])
-            if ir_mask.any():
-                st.markdown("#### IR · Injured Reserve")
-                show_roster_table(team_roster[ir_mask])
+            roster_column, strengths_column = st.columns([2.3, 1], gap="large")
+            with roster_column:
+                show_roster_table(team_roster[~ir_mask])
+                if ir_mask.any():
+                    st.markdown("#### IR · Injured Reserve")
+                    show_roster_table(team_roster[ir_mask], "roster_ir_table")
+            with strengths_column:
+                st.markdown("#### Your category profile")
+                scores = st.session_state.get("df_team_scores")
+                selected_scores = scores[scores.team_name == selected_team.strip()] if scores is not None and not scores.empty else pd.DataFrame()
+                if selected_scores.empty:
+                    st.info("Refresh data to calculate your category profile.")
+                else:
+                    row = selected_scores.iloc[0]
+                    ranks = sorted(((cat, int(row[f"{cat}_rank"])) for cat in ("PTS", "REB", "AST", "STL", "BLK", "3PM", "FG%", "FT%", "TO")), key=lambda item: item[1])
+                    total_teams = len(scores)
+                    strong = [cat for cat, rank in ranks if rank <= 2]
+                    weak = [cat for cat, rank in ranks if rank > total_teams - 2]
+                    st.write("**Strong categories:** " + (", ".join(strong) or "No top-two categories"))
+                    st.write("**Could strengthen:** " + (", ".join(weak) or "No bottom-two categories"))
+                    st.dataframe(pd.DataFrame([{"Category": cat, "League rank": f"#{rank} / {total_teams}"} for cat, rank in ranks]), hide_index=True, width="stretch")
+                    st.caption("Season-average roster strength versus the league; OUT/IR players excluded. Describes roster identity, not this week's close categories or a recommendation to release anyone.")
             render_roster_analysis(st.session_state.get("projection_data", {}).get("roster_analysis", {}).get(selected_team.strip()))
 
     else:
@@ -842,12 +822,16 @@ with tabs[2]:
 
                 st.markdown("""
 <style>
-.matchup-breakdowns {display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:28px;direction:ltr;}
-.matchup-breakdowns section {min-width:0;border:1px solid #80808035;border-radius:16px;padding:22px 18px;background:linear-gradient(135deg,#8080800b,#80808002);}
-.matchup-breakdowns p {text-align:center;font-size:13px;opacity:.75;min-height:40px;}
-.matchup-breakdowns h3 {text-align:center;font-size:24px;margin:8px 0 20px;}
+.matchup-breakdowns {display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px;direction:ltr;max-width:1150px;margin:0 auto;}
+.matchup-breakdowns section {display:flex;flex-direction:column;min-width:0;border:1px solid #80808035;border-radius:12px;padding:12px;background:linear-gradient(135deg,#8080800b,#80808002);}
+.matchup-breakdowns .matchup-breakdown {margin-top:auto;}
+.matchup-breakdowns p {text-align:center;font-size:13px;line-height:1.4;opacity:.75;min-height:0;margin:8px 0;}
+.matchup-breakdowns h3 {text-align:center;font-size:22px;margin:2px 0 10px;}
+.matchup-breakdowns .remaining-days {text-align:center;font-size:13px;opacity:.65;margin:-4px 0 6px;}
+.matchup-breakdowns .matchup-score {font-size:34px;margin:8px 0;}
+.matchup-breakdowns .matchup-summary {font-size:13px;min-height:0;margin-bottom:12px;}
 .matchup-breakdown {width:100%;border-collapse:collapse;table-layout:fixed;}
-.matchup-breakdown th,.matchup-breakdown td {border:1px solid #80808035;padding:14px 10px;text-align:center;font-size:17px;font-variant-numeric:tabular-nums;}
+.matchup-breakdown th,.matchup-breakdown td {border:1px solid #80808035;padding:7px 8px;text-align:center;font-size:16px;font-variant-numeric:tabular-nums;}
 .matchup-breakdown th {font-size:15px;overflow-wrap:anywhere;}
 .matchup-breakdown th:nth-child(2) {width:22%;}
 @media(max-width:750px) {.matchup-breakdowns {grid-template-columns:1fr;}}
@@ -857,19 +841,37 @@ with tabs[2]:
                 projected_table = category_table(projected_categories.get("home", {}), projected_categories.get("away", {}))
                 current_score_html = (f'<span style="color:{h_color}">{h_cat_wins}</span> '
                                       f'<span style="opacity:.3">:</span> <span style="color:{a_color}">{a_cat_wins}</span>')
-                st.markdown(
-                    f'<div class="matchup-breakdowns"><section><h3>Current results</h3>'
-                    f'<p>Week {selected_week} &middot; Stats accumulated through the latest refresh.</p>'
-                    f'<div class="matchup-score">{current_score_html}</div>'
-                    f'<div class="matchup-summary">{escape(status)} &middot; {ties} tied categories</div>'
-                    f'{current_table}</section>'
-                    f'<section><h3>Projected final results</h3>'
-                    f'<p>Current stats + season averages for remaining games in the active lineup for each day.</p>'
-                    f'<div class="matchup-score">{projected_html}</div>'
-                    f'<div class="matchup-summary">Week {selected_week} &middot; Estimated category wins at the end of the matchup</div>'
-                    f'{projected_table}</section></div>',
-                    unsafe_allow_html=True)
-                render_win_plan(league, box, selected_week, st.session_state.get("projection_data", {}))
+                remaining_html = ""
+                if selected_week <= int(league.currentMatchupPeriod):
+                    days_remaining = 0
+                    if selected_week == int(league.currentMatchupPeriod):
+                        days_remaining = sum(day >= int(league.current_week)
+                                             for day in remaining_matchup_periods(league, selected_week))
+                    remaining_label = f"{days_remaining} {'day' if days_remaining == 1 else 'days'} remaining"
+                    remaining_html = f'<div class="remaining-days">{remaining_label}</div>'
+                if selected_week < int(league.currentMatchupPeriod):
+                    st.markdown(
+                        '<div class="matchup-breakdowns" style="grid-template-columns:minmax(0,1fr);max-width:567px;">'
+                        '<section><h3>Final results</h3>'
+                        f'<p>Week {selected_week} &middot; Completed matchup</p>'
+                        f'<div class="matchup-score">{current_score_html}</div>'
+                        f'<div class="matchup-summary">{ties} tied categories</div>'
+                        f'{current_table}</section></div>', unsafe_allow_html=True)
+                else:
+                    st.markdown(
+                        f'<div class="matchup-breakdowns"><section><h3>Current results</h3>'
+                        f'<p>Week {selected_week} &middot; Stats accumulated through the latest refresh.</p>'
+                        f'<div class="matchup-score">{current_score_html}</div>'
+                        f'<div class="matchup-summary">{escape(status)} &middot; {ties} tied categories</div>'
+                        f'{current_table}</section>'
+                        f'<section><h3>Projected final results</h3>'
+                        f'{remaining_html}'
+                        f'<p>Current stats + season averages for remaining games in the active lineup for each day.</p>'
+                        f'<div class="matchup-score">{projected_html}</div>'
+                        f'<div class="matchup-summary">Week {selected_week} &middot; Estimated category wins at the end of the matchup</div>'
+                        f'{projected_table}</section></div>',
+                        unsafe_allow_html=True)
+                    render_win_plan(league, box, selected_week, st.session_state.get("projection_data", {}))
 
         else:
             st.info(f"No matchups found for Week {selected_week}.")
@@ -908,7 +910,9 @@ with tabs[5]:
                     for player in team.roster:
                         if reported_out_today(injury_payload, league, player.playerId, league.current_week):
                             player.injuryStatus = "OUT"
+                st.session_state["df_team_scores"] = calculate_roster_power(league.teams, league.year)
                 st.session_state.setdefault("projection_data", {}).update(load_projections(league))
+                st.session_state["projection_data"]["roster_analysis"] = analyze_rosters(league.teams, league.year)
                 st.session_state["projection_data"]["trade_model"] = build_trade_model(league.teams, league.year)
                 roster_data = st.session_state.get("df_players")
                 if roster_data is not None:
@@ -949,3 +953,7 @@ st.markdown(
 )
 # endregion
 
+
+
+with tabs[6]:
+    render_forecast_review(build_league())

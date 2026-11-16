@@ -1,11 +1,20 @@
 import unittest
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace as NS
 
-from projections import COUNTS, averages, load_projections
+from projections import COUNTS, averages, load_projections, remaining_matchup_periods
 
 
 class ProjectionTests(unittest.TestCase):
+    def test_current_monday_extends_through_sunday(self):
+        # Tuesday in Israel, still Monday's NBA scoring day in New York.
+        player = NS(schedule={"28": {"date": datetime(2026, 11, 17, 1, tzinfo=timezone.utc)}})
+        league = NS(matchup_ids={5: ["28"]}, teams=[NS(roster=[player])],
+                    settings=NS(matchup_periods={"5": [5]}))
+        self.assertEqual(remaining_matchup_periods(league, 5), list(range(28, 35)))
+        league.settings.matchup_periods["5"] = [5, 6]
+        self.assertEqual(remaining_matchup_periods(league, 5), list(range(28, 42)))
+
     def test_daily_rotation_and_weighted_shooting(self):
         future = datetime.now() + timedelta(days=1)
         def player(pid, points):

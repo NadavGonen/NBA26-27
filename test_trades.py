@@ -18,6 +18,17 @@ def sample_model():
 
 
 class TradeTests(unittest.TestCase):
+    def test_offered_player_search_respects_player_partner_and_fairness(self):
+        model = sample_model()
+        for send in model["teams"][1]["ids"]:
+            expected = [evaluate_trade(model, 1, 2, send, receive) for receive in model["teams"][2]["ids"]]
+            expected = [p for p in expected if p["fair"] and p["a"]["gain"] > 0]
+            proposals = recommend_trades(model, 1, opponent=2, outgoing=send)
+            self.assertEqual({p["receive"] for p in proposals}, {p["receive"] for p in expected})
+            self.assertTrue(all(p["send"] == send and p["theirs"] == 2 for p in proposals))
+        model["players"][10]["injury"] = "OUT"
+        self.assertEqual(recommend_trades(model, 1, outgoing=10), [])
+
     def test_swapping_direction_preserves_analysis(self):
         m = sample_model()
         first = evaluate_trade(m, 1, 2, 10, 20)

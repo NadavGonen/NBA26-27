@@ -123,9 +123,8 @@ def render_injuries(league, payload, expanded=False, selection_host=None):
 def render_return_watch(league, payload, selected_team):
     import pandas as pd
     import streamlit as st
-    from win_plan import market_data
-    from projections import averages
-    from power import calculate_roster_power, CATEGORIES
+    from win_plan import market_data, objective, shooting, category_utilities
+    from projections import averages, COUNTS, CATEGORIES
     st.markdown('<h3 style="text-align:center;">Injured free agents · Return watch</h3>', unsafe_allow_html=True)
     try:
         _, free = market_data(league, int(league.current_week))
@@ -133,8 +132,18 @@ def render_return_watch(league, payload, selected_team):
         st.info(f"Free agents could not be loaded: {error}")
         return
     today = datetime.now(ZoneInfo("America/New_York")).date()
-    power = calculate_roster_power(league.teams, league.year) if selected_team else None
-    team_row = power[power.team_name == selected_team.team_name.strip()].iloc[0] if power is not None and not power.empty else None
+    matchup = None
+    if selected_team:
+        for (week, home, away), result in st.session_state.get("projection_data", {}).get("results", {}).items():
+            if week == int(league.currentMatchupPeriod) and selected_team.team_id in (home, away):
+                side = "home" if selected_team.team_id == home else "away"
+                matchup = (result["totals"][side], result["totals"]["away" if side == "home" else "home"])
+                break
+    if not matchup or any(stats.get(cat) is None for stats in matchup for cat in CATEGORIES + COUNTS):
+        st.info("Refresh matchup data and select your team to rank returning players by matchup fit.")
+        return
+    baseline, opponent = matchup
+    before = category_utilities(baseline, opponent)
     candidates = []
     for player in free:
         report = payload["reports"].get(str(player.playerId))
@@ -148,29 +157,25 @@ def render_return_watch(league, payload, selected_team):
         except (TypeError, ValueError):
             continue
         days = (return_date - today).days
-        if not 0 <= days <= 14:
+        if not 0 <= days <= 7:
             continue
         avg, source = averages(player, league.year)
-        helps = []
-        if team_row is not None and "Missing" not in source:
-            for cat in CATEGORIES:
-                if cat in ("FG%", "FT%"):
-                    made, attempts = ("FGM", "FGA") if cat == "FG%" else ("FTM", "FTA")
-                    value = avg[made] / avg[attempts] if avg[attempts] else None
-                else:
-                    value = avg[cat]
-                if value is not None and (value < team_row[f"{cat}_value"] if cat == "TO" else value > team_row[f"{cat}_value"]):
-                    helps.append(cat)
-        quality = avg["PTS"] / 20 + avg["REB"] / 6 + avg["AST"] / 5 + avg["STL"] + avg["BLK"] + avg["3PM"] / 2
+        if "Missing" in source:
+            continue
+        projected = shooting({key: baseline[key] + avg[key] for key in COUNTS})
+        after = category_utilities(projected, opponent)
+        helps = sorted((cat for cat in CATEGORIES if after[cat] - before[cat] > .001),
+                       key=lambda cat: after[cat] - before[cat], reverse=True)
+        quality = 100 * (objective(projected, opponent) - objective(baseline, opponent)) / len(CATEGORIES)
         caution = "Re-evaluation is not a return date" if re.search(r"re.?evaluat", text) else "Estimated date; not confirmed"
         candidates.append({"Player": player.name, "Position": player.position, "Status": report["status"],
-                           "Return estimate": return_date.isoformat(), "Could help": ", ".join(helps) or "—",
+                           "Return estimate": return_date.isoformat(), "Matchup fit": round(quality, 2), "Could help": ", ".join(helps) or "—",
                            "Caution": caution, "Latest update": report["headline"], "Source": report["source"],
                            "_days": days, "_quality": quality})
     if not candidates:
-        st.info("No immediately available injured players have a usable return estimate within 14 days.")
+        st.info("No immediately available injured players have a usable return estimate within 7 days.")
         return
-    table = pd.DataFrame(candidates).sort_values(["_days", "_quality"], ascending=[True, False]).drop(columns=["_days", "_quality"])
+    table = pd.DataFrame(candidates).sort_values(["_quality", "_days", "Player"], ascending=[False, True, True]).drop(columns=["_days", "_quality"])
     st.dataframe(table, hide_index=True, use_container_width=True,
                  column_config={"Source": st.column_config.LinkColumn(display_text="ESPN")})
-    st.caption("Watchlist only: these players are free agents available to add now, not pending waiver claims. ESPN return estimates may move; verify the report and your IR space before using an acquisition.")
+    st.caption("Returns within the next 7 days, regardless of matchup end. Ranked by estimated per-game contribution to your current matchup's categories; this is not a weekly add/drop forecast or a win probability. Return dates are estimates, not confirmed availability. Free agents only, not pending waiver claims.")

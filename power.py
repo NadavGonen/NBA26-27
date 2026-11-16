@@ -5,6 +5,11 @@ import pandas as pd
 CATEGORIES = ("PTS", "REB", "AST", "STL", "BLK", "3PM", "FG%", "FT%", "TO")
 
 
+def excluded_from_power(player):
+    return (str(getattr(player, "lineupSlot", "")).upper() in ("IR", "IL", "IL+")
+            or str(getattr(player, "injuryStatus", "")).upper() in ("OUT", "IR", "INJURED_RESERVE"))
+
+
 def calculate_roster_power(teams, year):
     """Equal per-game weight per roster player, independent of schedules/results."""
     from projections import averages, COUNTS
@@ -14,8 +19,8 @@ def calculate_roster_power(teams, year):
         values = []
         missing = 0
         for player in team.roster:
-            # Bench players are part of roster quality; dedicated IR slots are excluded.
-            if getattr(player, "lineupSlot", "") in ("IR", "IL", "IL+"):
+            # Available bench players count; OUT and injured reserve players do not.
+            if excluded_from_power(player):
                 continue
             avg, source = averages(player, year)
             if "Missing" in source:

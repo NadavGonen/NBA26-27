@@ -3,13 +3,14 @@ from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 from html import escape
 import json
+import hashlib
 import math
-import time
+from itertools import combinations
 import pandas as pd
 import streamlit as st
 from espn_api.basketball.player import Player
 from espn_api.basketball.constant import POSITION_MAP
-from projections import averages, COUNTS, CATEGORIES, BENCH, category_score
+from projections import averages, COUNTS, CATEGORIES, BENCH, category_score, remaining_matchup_periods, number
 from records_view import short_name
 
 LOCAL_ZONE = ZoneInfo("Asia/Jerusalem")
@@ -39,14 +40,78 @@ def shooting(totals):
 
 def objective(totals, opponent):
     """Smooth category advantages favor reachable categories over already safe ones."""
-    score = 0.0
+    return sum(category_utilities(totals, opponent).values())
+
+
+def category_utilities(totals, opponent):
+    scores = {}
     for cat in CATEGORIES:
         scale = max(abs(opponent[cat]) * .08, .012 if cat in ("FG%", "FT%") else 2.0)
         margin = (totals[cat] - opponent[cat]) / scale
         if cat == "TO":
             margin = -margin
-        score += 1 / (1 + math.exp(-max(-40, min(40, margin))))
-    return score
+        scores[cat] = 1 / (1 + math.exp(-max(-40, min(40, margin))))
+    return scores
+
+
+def rank_matchup_contributions(player_ids, players, today, totals, opponent):
+    baseline = objective(totals, opponent)
+    def rank(pid):
+        projected = shooting({k: totals[k] + today[pid][k] for k in COUNTS})
+        gain = objective(projected, opponent) - baseline
+        return (-gain, players[pid].name.casefold(), pid)
+    return sorted(player_ids, key=rank)
+
+
+def weekly_candidate_order(players, gains):
+    return sorted((pid for pid in gains if pid in players),
+                  key=lambda pid: (-gains[pid], players[pid].name.casefold(), pid))
+
+
+def category_statuses(totals, opponent, remaining, opponent_remaining):
+    """Heuristic closeness bands from remaining production, not probabilities."""
+    result = {}
+    for cat in CATEGORIES:
+        gap = totals[cat] - opponent[cat]
+        advantage = -gap if cat == "TO" else gap
+        if cat in ("FG%", "FT%"):
+            attempts = "FGA" if cat == "FG%" else "FTA"
+            variance = sum(max(0, future[attempts]) * final[cat] * (1 - final[cat])
+                           / max(final[attempts], 1) ** 2
+                           for final, future in ((totals, remaining), (opponent, opponent_remaining)))
+            band = 1.5 * math.sqrt(max(0, variance))
+        else:
+            band = 1.5 * math.sqrt(max(0, remaining[cat]) + max(0, opponent_remaining[cat]))
+        close = abs(advantage) <= band
+        label = ("Protect" if close else "Strong lead") if advantage > 0 else ("Chase" if close else "Long shot")
+        result[cat] = {"label": label, "gap": gap, "band": band, "close": close}
+    return result
+
+
+def style_player_contributions(frame, statuses):
+    styles = pd.DataFrame("", index=frame.index, columns=frame.columns)
+    for cat in CATEGORIES:
+        if statuses[cat]["close"]:
+            styles[cat] = "background-color:#fff2cc;color:#493b17;"
+        best = frame[cat].min() if cat == "TO" else frame[cat].max()
+        if frame[cat].nunique() > 1:
+            styles.loc[frame[cat] == best, cat] = "background-color:#d9f2df;color:#14532d;font-weight:700;"
+    return styles
+
+
+def compare_lineup_players(lineup, first, second, slots, first_stats, second_stats, weekly_total, opponent):
+    """Swap today's players only; preserve the rest of the weekly plan."""
+    players = [p for p, _ in lineup if p.playerId != first.playerId] + [second]
+    alternative = legal_lineup(players, slots, {p.playerId: 1 for p in players})
+    if len(alternative) != len(players):
+        raise ValueError("This swap cannot fit the legal positions while keeping the other starters.")
+    after = shooting({k: weekly_total[k] - first_stats[k] + second_stats[k] for k in COUNTS})
+    before_utility, after_utility = category_utilities(weekly_total, opponent), category_utilities(after, opponent)
+    rows = [{"Category": cat, first.name: shooting(first_stats)[cat], second.name: shooting(second_stats)[cat],
+             "Week with " + first.name: weekly_total[cat], "Week with " + second.name: after[cat],
+             "Opponent": opponent[cat], "Category impact": after_utility[cat] - before_utility[cat]}
+            for cat in CATEGORIES]
+    return after, alternative, rows
 
 
 def legal_lineup(players, slots, values):
@@ -66,18 +131,85 @@ def legal_lineup(players, slots, values):
     return max(states.values(), key=lambda item: item[0])[1]
 
 
+def weekly_lineup_plan(roster, periods, slots_by_day, contributions, fixed, opponent, option_cache=None):
+    """Optimize whole-week category utility by repeated exact daily searches.
+
+    Every daily candidate is a legal full lineup. Coordinate ascent accounts for
+    category saturation across days, but does not promise a global optimum.
+    """
+    cache = option_cache if option_cache is not None else {}
+    def assignment(group, slots):
+        key = ("assignment", tuple(sorted(p.playerId for p in group)), tuple(slots))
+        if key not in cache:
+            ordered = sorted(group, key=lambda p: sum(s in p.eligibleSlots for s in slots))
+            def place(index, remaining):
+                if index == len(ordered):
+                    return []
+                player = ordered[index]
+                for slot in dict.fromkeys(remaining):
+                    if slot not in player.eligibleSlots:
+                        continue
+                    rest = list(remaining)
+                    rest.remove(slot)
+                    tail = place(index + 1, rest)
+                    if tail is not None:
+                        return [(player, slot)] + tail
+                return None
+            cache[key] = place(0, slots)
+        return cache[key]
+    options = {}
+    for day in periods:
+        players = [p for p in roster if (day, p.playerId) in contributions]
+        slots = slots_by_day[day]
+        key = (day, tuple(sorted(p.playerId for p in players)), tuple(slots))
+        if key not in cache:
+            candidates = []
+            for size in range(min(len(players), len(slots)), -1, -1):
+                for group in combinations(players, size):
+                    lineup = assignment(group, slots)
+                    if lineup is None:
+                        continue
+                    totals = {k: sum(contributions[day, p.playerId][k] for p in group) for k in COUNTS}
+                    candidates.append((lineup, totals))
+                if candidates:
+                    break
+            cache[key] = candidates
+        options[day] = cache[key]
+    best = None
+    # Opposite day orders reduce sensitivity to the starting weekly allocation.
+    for order in (list(periods), list(reversed(periods))):
+        chosen = {d: options[d][0] for d in periods}
+        total = {k: fixed[k] + sum(chosen[d][1][k] for d in periods) for k in COUNTS}
+        for _ in range(6):
+            changed = False
+            for d in order:
+                rest = {k: total[k] - chosen[d][1][k] for k in COUNTS}
+                winner = max(options[d], key=lambda option: objective(
+                    shooting({k: rest[k] + option[1][k] for k in COUNTS}), opponent))
+                changed |= winner is not chosen[d]
+                chosen[d] = winner
+                total = {k: rest[k] + winner[1][k] for k in COUNTS}
+            if not changed:
+                break
+        final = shooting(total)
+        score = objective(final, opponent)
+        if best is None or score > best[0]:
+            best = (score, final, {d: chosen[d][0] for d in periods})
+    return best[1], best[2]
+
+
 def lineup_changes(before, after, added_id):
     after_ids = {p.playerId for p, _ in after}
     benched = [(p.name, slot) for p, slot in before if p.playerId not in after_ids]
-    added_slot = next(slot for p, slot in after if p.playerId == added_id)
+    added_slot = next((slot for p, slot in after if p.playerId == added_id), None)
     before_slots = {p.playerId: slot for p, slot in before}
     moved = [(p.name, before_slots[p.playerId], slot) for p, slot in after
              if p.playerId in before_slots and before_slots[p.playerId] != slot]
     return benched, added_slot, moved
 
 
-@st.cache_resource(ttl=180, show_spinner=False)
-def market_data(_league, scoring_day):
+@st.cache_resource(ttl=300, max_entries=8, show_spinner=False)
+def market_data(_league, scoring_day, league_id=None, season=None, projection_stamp=""):
     settings_data = _league.espn_request.league_get(params={"view": ["mSettings", "mRoster", "mTeam"]})
     filters = {"players": {"filterStatus": {"value": ["FREEAGENT"]}, "limit": 500,
                            "sortPercOwned": {"sortPriority": 1, "sortAsc": False}}}
@@ -134,8 +266,6 @@ def recommend(league, box, team, snapshot, raw, free, now):
     entries = getattr(daily_box, daily_side + "_lineup")
     slot_by_id = {p.playerId: p.slot_position for p in entries}
     metadata = {e["playerId"]: e for e in raw_team["roster"]["entries"]}
-    existing_rows = [r for r in snapshot.get("players", []) if r["Team"] == team.team_name and r["Day"] == day]
-    baseline_day = {key: sum(r[key] for r in existing_rows) for key in COUNTS}
     # Locked active slots are preserved, including games already underway.
     available_slots = slots.copy()
     locked = []
@@ -155,60 +285,52 @@ def recommend(league, box, team, snapshot, raw, free, now):
             rows.append({"Player": p.name, "Position": p.position, "Slot": slot_by_id.get(p.playerId, "BE"),
                          "Game time (Israel)": date.astimezone(LOCAL_ZONE).strftime("%d/%m %H:%M"),
                          "Status": "Started / locked" if date <= now else p.injuryStatus})
-    valid_roster = [p for p in roster if game_time(p, day) and game_time(p, day) > now
-                    and slot_by_id.get(p.playerId) not in ("IR", "IL", "IL+")
-                    and p.injuryStatus not in ("OUT", "INJURED_RESERVE", "SUSPENSION", "SUSPENDED")
-                    and not reported_out_today(injury_payload, league, p.playerId, day)]
-    avg = {}
     from ml_projections import load_latest, game_projection
     ml_payload = load_latest()
+    periods = [d for d in remaining_matchup_periods(league, week) if d >= day]
+    slots_by_day = {d: available_slots if d == day else slots for d in periods}
+    contributions, avg = {}, {}
     for p in roster + free:
         value, source = averages(p, league.year)
-        prediction = game_projection(ml_payload, league, p.playerId, day)
-        if prediction is not None:
-            value = {key: prediction[key] for key in COUNTS}
-            source = "Validated ML / baseline blend"
-        if "Missing" not in source:
-            avg[p.playerId] = value
-    valid_roster = [p for p in valid_roster if p.playerId in avg]
-
-    def estimate(lineup, drop=None):
-        new = {key: base[key] - baseline_day[key] + sum(avg[p.playerId][key] for p, _ in lineup) for key in COUNTS}
-        # A released player also loses any remaining projected contributions this matchup.
-        if drop is not None:
-            for row in snapshot.get("players", []):
-                if row["Team"] == team.team_name and row["Player"] == drop.name and row["Day"] > day:
-                    for key in COUNTS:
-                        new[key] -= row[key]
-        return shooting(new)
-
-    values = {pid: objective(shooting({k: base[k] + stats[k] for k in COUNTS}), opponent) - objective(base, opponent)
-              for pid, stats in avg.items()}
-    # Prefer filling legal slots, even if an individual player adds turnovers.
-    values = {pid: value + 2 for pid, value in values.items()}
-    baseline_lineup = legal_lineup(valid_roster, available_slots, values)
-    no_add = estimate(baseline_lineup)
+        if "Missing" in source:
+            continue
+        avg[p.playerId] = value
+        if (slot_by_id.get(p.playerId, getattr(p, "lineupSlot", "")) in ("IR", "IL", "IL+")
+                or p.injuryStatus in ("OUT", "INJURED_RESERVE", "SUSPENDED", "SUSPENSION")):
+            continue
+        for d in periods:
+            date = game_time(p, d)
+            if date is None or date <= now or reported_out_today(injury_payload, league, p.playerId, d):
+                continue
+            prediction = game_projection(ml_payload, league, p.playerId, d)
+            contributions[d, p.playerId] = {k: prediction[k] for k in COUNTS} if prediction else value
+    # Remove every previously forecast future game before rebuilding daily lineups.
+    # Actual production and already locked games remain unchanged.
+    future_rows = [r for r in snapshot.get("players", []) if r["Team"] == team.team_name
+                   and r["Day"] in periods and datetime.fromisoformat(r["Game time (UTC)"]) > now]
+    fixed = {k: base[k] - sum(r[k] for r in future_rows) for k in COUNTS}
+    option_cache = {}
+    def plan(players):
+        return weekly_lineup_plan(players, periods, slots_by_day, contributions, fixed, opponent, option_cache)
+    no_add, baseline_plan = plan(roster)
+    baseline_lineup = baseline_plan.get(day, [])
+    ir_slots = ("IR", "IL", "IL+")
+    regular_capacity = sum(count for key, count in roster_settings["lineupSlotCounts"].items()
+                           if POSITION_MAP.get(int(key)) not in ir_slots)
+    regular_count = sum(slot_by_id.get(p.playerId, getattr(p, "lineupSlot", "")) not in ir_slots for p in roster)
     drops = [p for p in roster if p.playerId not in locked and p.playerId in avg
+             and (regular_count < regular_capacity or slot_by_id.get(p.playerId, getattr(p, "lineupSlot", "")) not in ir_slots)
              and metadata.get(p.playerId, {}).get("playerPoolEntry", {}).get("player", {}).get("droppable") is True
              and not (game_time(p, day) and game_time(p, day) <= now)
              and not metadata.get(p.playerId, {}).get("pendingTransactionIds")]
-    # Protect the stronger half of the roster from daily streaming recommendations.
-    def roster_quality(player):
-        value = avg[player.playerId]
-        return (value["PTS"] / 20 + value["REB"] / 6 + value["AST"] / 5 +
-                value["STL"] + value["BLK"] + value["3PM"] / 2 - value["TO"] / 3)
-    ranked_roster = sorted([p for p in roster if p.playerId in avg
-                            and slot_by_id.get(p.playerId) not in ("IR", "IL", "IL+")], key=roster_quality)
-    streamable = {p.playerId for p in ranked_roster[:max(1, len(ranked_roster) // 2)]}
-    drops = [p for p in drops if p.playerId in streamable]
-    idle_drops = [p for p in drops if not game_time(p, day)]
-    if idle_drops:
-        drops = idle_drops
     recommendations = []
+    weekly_gains = {}
     position_limits = roster_settings.get("positionLimits", {})
     for add in free:
         date = game_time(add, day)
-        if not has_remaining_game_today(add, day, now) or add.playerId not in avg or add.injuryStatus in ("OUT", "INJURED_RESERVE", "SUSPENDED", "SUSPENSION") or reported_out_today(injury_payload, league, add.playerId, day):
+        if not has_remaining_game_today(add, day, now):
+            continue
+        if not any((d, add.playerId) in contributions for d in periods) or add.playerId not in avg or add.injuryStatus in ("OUT", "INJURED_RESERVE", "SUSPENDED", "SUSPENSION") or reported_out_today(injury_payload, league, add.playerId, day):
             continue
         choices = []
         for drop in drops:
@@ -218,14 +340,15 @@ def recommend(league, box, team, snapshot, raw, free, now):
             count = sum(p.position == add.position for p in roster if p.playerId != drop.playerId) + 1
             if limit >= 0 and count > limit:
                 continue
-            lineup = legal_lineup([p for p in valid_roster if p.playerId != drop.playerId] + [add], available_slots, values)
-            if not any(p.playerId == add.playerId for p, _ in lineup):
+            final, weekly_plan = plan([p for p in roster if p.playerId != drop.playerId] + [add])
+            if not any(p.playerId == add.playerId for daily_lineup in weekly_plan.values() for p, _ in daily_lineup):
                 continue
-            final = estimate(lineup, drop)
+            lineup = weekly_plan.get(day, [])
             gain = objective(final, opponent) - objective(no_add, opponent)
-            choices.append((gain, not bool(game_time(drop, day)), -sum(avg[drop.playerId].values()), drop, final, lineup))
+            choices.append((gain, not bool(game_time(drop, day)), -sum(avg[drop.playerId].values()), drop, final, lineup, weekly_plan))
         if choices:
-            gain, _, _, drop, final, lineup = max(choices, key=lambda row: row[:3])
+            gain, _, _, drop, final, lineup, weekly_plan = max(choices, key=lambda row: row[:3])
+            weekly_gains[add.playerId] = gain
             if gain <= 1e-6:
                 continue
             improvements, harms = [], []
@@ -241,14 +364,147 @@ def recommend(league, box, team, snapshot, raw, free, now):
             benched, added_slot, moved = lineup_changes(baseline_lineup, lineup, add.playerId)
             recommendations.append({"add": add, "drop": drop, "gain": gain, "totals": final,
                                     "before": no_add, "benched": benched, "added_slot": added_slot, "moved": moved,
-                                    "helps": improvements, "hurts": harms, "score": (win, loss), "lineup": lineup})
-    return rows, baseline_lineup, sorted(recommendations, key=lambda row: row["gain"], reverse=True)[:5], raw_team
+                                    "helps": improvements, "hurts": harms, "score": (win, loss), "lineup": lineup, "weekly_plan": weekly_plan})
+    raw_team = dict(raw_team)
+    own_remaining = {k: sum(contributions[d, p.playerId][k] for d, daily_lineup in baseline_plan.items()
+                            for p, _ in daily_lineup) for k in COUNTS}
+    opponent_rows = [r for r in snapshot.get("players", []) if r["Team"] != team.team_name
+                     and r["Team"] == getattr(box, other + "_team").team_name
+                     and datetime.fromisoformat(r["Game time (UTC)"]) > now]
+    opponent_remaining = {k: sum(r[k] for r in opponent_rows) for k in COUNTS}
+    raw_team["comparison"] = {"totals": no_add, "opponent": opponent,
+                              "weekly_gains": weekly_gains,
+                              "current": {cat: number(getattr(box, side + "_stats", {}), cat) for cat in CATEGORIES},
+                              "opponent_current": {cat: number(getattr(box, other + "_stats", {}), cat) for cat in CATEGORIES},
+                              "statuses": category_statuses(no_add, opponent, own_remaining, opponent_remaining),
+                              "today": {pid: stats for (d, pid), stats in contributions.items() if d == day},
+                              "slots": available_slots}
+    recommendation_by_id = {row["add"].playerId: row for row in recommendations}
+    ordered_ids = weekly_candidate_order({p.playerId: p for p in free}, weekly_gains)
+    ordered_recommendations = [recommendation_by_id[pid] for pid in ordered_ids if pid in recommendation_by_id]
+    return rows, baseline_lineup, ordered_recommendations[:4], raw_team
 
 
-@st.cache_data(ttl=90, show_spinner=False)
-def cached_recommend(_league, _box, _team, _snapshot, _raw, _free, minute, week, day, team_id,
-                     projection_stamp, model_stamp, injury_stamp):
+def recommendation_state(raw, free, roster, day, now):
+    """Invalidate on roster/market changes and game locks, rather than each minute."""
+    locked = sorted(p.playerId for p in roster + free
+                    if game_time(p, day) is not None and game_time(p, day) <= now)
+    market = [(p.playerId, p.injuryStatus, p.eligibleSlots, p.stats) for p in free]
+    payload = {"settings": raw.get("settings"), "teams": raw.get("teams"),
+               "market": market, "locked": locked}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
+
+
+@st.cache_data(ttl=900, max_entries=24, show_spinner=False)
+def cached_recommend(_league, _box, _team, _snapshot, _raw, _free, league_id, season, week, day, team_id,
+                     projection_stamp, model_stamp, injury_stamp, state_stamp):
+    # Comparison schema v2 includes actual matchup totals.
+    schema_version = 5
     return recommend(_league, _box, _team, _snapshot, _raw, _free, datetime.now(timezone.utc))
+
+
+@st.fragment
+def render_player_comparison(team, lineup, context, week, day, free):
+    statuses = context["statuses"]
+    st.markdown('<h4 style="text-align:center;">Compare players</h4>', unsafe_allow_html=True)
+    st.caption("Add or remove players from your roster and available free agents. Values are projected contributions for today.")
+    today = context["today"]
+    roster_ids = {p.playerId for p in team.roster}
+    players = {p.playerId: p for p in team.roster}
+    weekly_gains = context["weekly_gains"]
+    players.update({p.playerId: p for p in free
+                    if p.playerId in weekly_gains and p.playerId in today and p.playerId not in roster_ids})
+    starters = [p.playerId for p, _ in lineup if p.playerId in today]
+    bench = [p.playerId for p in team.roster if p.playerId in today and p.playerId not in starters]
+    defaults = starters[:1] + bench[:1]
+    if len(defaults) < 2:
+        defaults = (defaults + [pid for pid in players if pid in roster_ids and pid in today and pid not in defaults])[:2]
+    st.markdown("""<style>
+.st-key-compare_roster_picker [data-baseweb="tag"],
+.st-key-compare_market_picker [data-baseweb="tag"] {
+    background-color:#dbe5ef !important;color:#243b53 !important;
+}
+.st-key-compare_roster_picker [data-baseweb="tag"] *,
+.st-key-compare_market_picker [data-baseweb="tag"] * {
+    color:#243b53 !important;
+}
+</style>""", unsafe_allow_html=True)
+    left, right = st.columns([1, 2.6], gap="medium")
+    prefix = f"compare_{team.team_id}_{week}_{day}"
+    with left:
+        with st.container(border=True, key="compare_roster_picker"):
+            st.markdown("**Your team**")
+            own_selected = st.multiselect(
+                "Roster players", [p.playerId for p in team.roster], default=defaults,
+                format_func=lambda pid: players[pid].name,
+                placeholder="Search your roster…", key=prefix + "_roster")
+    with left:
+        with st.container(border=True, key="compare_market_picker"):
+            st.markdown("**Waiver / Free agents**")
+            ranked_free = weekly_candidate_order({pid: p for pid, p in players.items() if pid not in roster_ids}, weekly_gains)
+            free_selected = st.multiselect(
+                "Available players", ranked_free,
+                format_func=lambda pid: players[pid].name,
+                placeholder="Type a player's name to search…", key=prefix + "_market")
+            st.caption("Only players with a remaining projected game today · Sorted by weekly swap value, including the released player and legal daily lineups.")
+    with right:
+        selected = own_selected + free_selected
+        if not selected:
+            st.info("Add players above to build your comparison.")
+            return
+        rows = []
+        unavailable = []
+        for pid in selected:
+            player = players[pid]
+            stats = shooting(today[pid]) if pid in today else dict.fromkeys(CATEGORIES)
+            availability = ""
+            if pid not in today:
+                date = game_time(player, day)
+                if date is None:
+                    availability = "No game today"
+                elif date <= datetime.now(timezone.utc):
+                    availability = "Game started / locked"
+                elif player.injuryStatus in ("OUT", "INJURED_RESERVE", "SUSPENDED", "SUSPENSION"):
+                    availability = player.injuryStatus
+                else:
+                    availability = "No projection today"
+            rows.append({"Player": player.name + (" · FA" if pid not in roster_ids else "")
+                         + (f" · {availability}" if availability else ""),
+                         **{cat: stats[cat] for cat in CATEGORIES}})
+            if pid not in today:
+                unavailable.append(player.name)
+        if unavailable:
+            st.caption("No remaining projected game today (—): " + ", ".join(unavailable))
+        player_count = len(rows)
+        rows.extend({"Player": label, **{cat: values[cat] for cat in CATEGORIES}} for label, values in (
+            ("Your team · Current", context["current"]),
+            ("Opponent · Current", context["opponent_current"]),
+            ("Your team · Projected", context["totals"]),
+            ("Opponent · Projected", context["opponent"])))
+        frame = pd.DataFrame(rows)
+        def comparison_styles(data):
+            styles = pd.DataFrame("", index=data.index, columns=data.columns)
+            styles.iloc[:player_count] = style_player_contributions(data.iloc[:player_count], statuses)
+            styles.iloc[player_count:] = "background-color:#edf1f5;color:#475569;"
+            styles.iloc[player_count] = "background-color:#edf1f5;color:#475569;border-top:4px solid #475569;"
+            return styles
+        styled = frame.style.apply(comparison_styles, axis=None)
+        st.caption("🎯 Chase — close deficit or tie · 🛡️ Protect — narrow lead · 🔴 Long shot — large projected deficit · 🟢 Strong lead — large projected advantage · Green cells — better player contribution.")
+        st.caption("Current = totals at the latest data refresh. Projected = end-of-matchup estimate with the suggested weekly lineup; selecting players does not change it.")
+        labels = {cat: f"{'🎯 ' if statuses[cat]['label'] == 'Chase' else '🛡️ ' if statuses[cat]['label'] == 'Protect' else '🔴 ' if statuses[cat]['label'] == 'Long shot' else '🟢 '}{cat}"
+                  for cat in CATEGORIES}
+        styled = (styled.hide(axis="index")
+                  .format({cat: "{:.3f}" if cat in ("FG%", "FT%") else "{:.2f}" for cat in CATEGORIES},
+                          na_rep="—", escape="html")
+                  .relabel_index(["Player"] + [labels[cat] for cat in CATEGORIES], axis="columns")
+                  .set_table_attributes('style="width:auto;margin:0 auto 0 0;border-collapse:collapse;"')
+                  .set_table_styles([
+                      {"selector": "th, td", "props": [("padding", "9px 12px"), ("border", "1px solid #cbd5e1"), ("font-size", "13px"), ("text-align", "center"), ("vertical-align", "middle")]},
+                      {"selector": "th:first-child, td:first-child", "props": [("white-space", "nowrap")]},
+                      {"selector": "th", "props": [("font-weight", "500"), ("color", "#64748b")]},
+                  ]))
+        st.markdown('<div style="overflow-x:auto;">' + styled.to_html() + '</div>', unsafe_allow_html=True)
+
 
 
 def render_win_plan(league, box, week, snapshot):
@@ -271,6 +527,24 @@ def render_win_plan(league, box, week, snapshot):
 .daily-player img {display:block;width:110px;max-width:100%;height:85px;object-fit:contain;margin:8px auto;}
 .daily-player-name {font-size:15px;font-weight:700;line-height:1.4;overflow-wrap:anywhere;}
 .daily-player-empty {height:85px;display:flex;align-items:center;justify-content:center;font-size:30px;opacity:.25;margin:8px 0;}
+[class*="st-key-win_card_"] {
+    position:relative;
+    border:1px solid #cbd5e1 !important;
+    border-radius:14px;
+    padding-top:14px !important;
+    background-clip:padding-box !important;
+}
+[class*="st-key-win_card_"]::after {
+    content:"";position:absolute;inset:0;z-index:5;
+    border:1px solid #cbd5e1;border-radius:14px;pointer-events:none;
+}
+.signing-card-body {height:360px;display:flex;flex-direction:column;}
+.signing-card-body .signing-summary {flex:1;display:flex;flex-direction:column;}
+.signing-card-body .signing-lineup-note {min-height:54px;}
+.signing-card-body .signing-drop-note {margin-top:auto !important;}
+[class*="st-key-win_card_"] [data-testid="stMarkdownContainer"] p {
+    box-shadow:none !important;
+}
 @media(max-width:900px) {.daily-lineup {grid-template-columns:repeat(3,minmax(0,1fr));}}
 </style>
 """, unsafe_allow_html=True)
@@ -282,14 +556,16 @@ def render_win_plan(league, box, week, snapshot):
     now = datetime.now(timezone.utc)
     try:
         with st.spinner("Checking free agents, legal positions and projected category changes…"):
-            raw, free = market_data(league, int(league.current_week))
+            projection_stamp = snapshot.get("loaded_at", "")
+            raw, free = market_data(league, int(league.current_week), league.league_id, league.year, projection_stamp)
             from ml_projections import load_latest
             from injury_updates import latest_injuries
             model_stamp = (load_latest() or {}).get("created_at", "")
             injury_stamp = (latest_injuries() or {}).get("checked_at", "")
             rows, lineup, recommendations, raw_team = cached_recommend(
-                league, box, team, snapshot, raw, free, int(time.time() // 60), week, int(league.current_week),
-                team.team_id, snapshot.get("loaded_at", ""), model_stamp, injury_stamp)
+                league, box, team, snapshot, raw, free, league.league_id, league.year, week, int(league.current_week),
+                team.team_id, projection_stamp, model_stamp, injury_stamp,
+                recommendation_state(raw, free, team.roster, int(league.current_week), now))
         st.markdown('<h4 style="text-align:center;">Suggested lineup</h4>', unsafe_allow_html=True)
         started = [r for r in rows if r["Status"] == "Started / locked" and r["Slot"] not in BENCH]
         suggested = [(r["Player"], r["Slot"]) for r in started] + [(p.name, slot) for p, slot in lineup]
@@ -309,16 +585,10 @@ def render_win_plan(league, box, week, snapshot):
             cards.append(f'<div class="daily-player"><div class="daily-player-slot">{slot}</div>'
                          f'{portrait}<div class="daily-player-name">{escape(name)}</div></div>')
         st.markdown('<div class="daily-lineup">' + "".join(cards) + '</div>', unsafe_allow_html=True)
-        settings = raw["settings"]["acquisitionSettings"]
+        render_player_comparison(team, lineup, raw_team["comparison"], week, int(league.current_week), free)
+        st.markdown('<h4 style="text-align:center;margin-top:32px;">Waiver &amp; free-agent signings</h4>', unsafe_allow_html=True)
         if not recommendations:
-            st.info("No eligible free-agent add improves the projected matchup over your best available lineup today.")
-        transactions = raw.get("plan_transactions")
-        if transactions is not None and settings.get("matchupLimitPerScoringPeriod"):
-            used = sum(t.get("teamId") == team.team_id and int(t.get("scoringPeriodId", -1)) == int(league.current_week)
-                       and t.get("status") == "EXECUTED" for t in transactions)
-            if used >= int(settings["matchupAcquisitionLimit"]):
-                st.info("Today's acquisition limit has already been used. No additional add is recommended today.")
-                return
+            st.info("No eligible roster swap improves the remaining-week estimate after rebuilding legal daily lineups for both rosters.")
         roster_lock = raw["settings"]["rosterSettings"].get("rosterLocktimeType")
         if roster_lock == "FIRSTGAME_SCORINGPERIOD":
             dates = [game["date"] for schedule in league.pro_schedule.values()
@@ -326,46 +596,53 @@ def render_win_plan(league, box, week, snapshot):
             if dates and min(dates) / 1000 <= now.timestamp():
                 st.info("Today's roster-add window may be locked after the first game. No same-day add recommendations are shown.")
                 return
-        for offset in range(0, len(recommendations), 2):
-            columns = st.columns(2, gap="medium")
-            for column_index, rec in enumerate(recommendations[offset:offset + 2]):
-                index = offset + column_index + 1
+        if recommendations:
+            columns = st.columns(len(recommendations), gap="medium")
+            for column_index, rec in enumerate(recommendations):
                 with columns[column_index]:
                     add, drop = rec["add"], rec["drop"]
                     with st.container(border=True, key=f"win_card_{team.team_id}_{add.playerId}_{drop.playerId}"):
-                        add_time = game_time(add, int(league.current_week)).astimezone(LOCAL_ZONE)
+                        add_time = game_time(add, int(league.current_week))
                         drop_note = "No game today" if not game_time(drop, int(league.current_week)) else "Has a game today"
-                        lineup_note = ("Out of the active lineup: " + ", ".join(name for name, _ in rec["benched"])) if rec["benched"] else "Fills an available active slot"
-                        lineup_note += f' · {add.name} starts at {rec["added_slot"]}'
+                        lineup_note = ("Out of today's active lineup: " + ", ".join(name for name, _ in rec["benched"])) if rec["benched"] else ("Fills an available active slot" if rec["added_slot"] else "Improves the remaining-week lineup")
+                        lineup_note += (f' · {add.name} starts at {rec["added_slot"]}' if rec['added_slot'] else f' · {add.name} contributes later this matchup')
                         if rec["moved"]:
                             lineup_note += " · " + "; ".join(f"{name}: {old} → {new}" for name, old, new in rec["moved"])
                         st.markdown(
-                            '<div style="display:flex;justify-content:center;align-items:center;gap:8px;margin:8px 0 24px;flex-wrap:nowrap;">'
-                            '<div style="display:flex;align-items:center;gap:8px;min-width:0;flex:0 1 auto;">'
+                            '<div class="signing-card-body">'
+                            '<div style="display:grid;grid-template-columns:minmax(0,1fr) 22px minmax(0,1fr);align-items:center;gap:6px;margin:4px 0 14px;">'
+                            '<div style="display:flex;flex-direction:column;align-items:center;gap:4px;min-width:0;text-align:center;">'
                             f'<img src="https://a.espncdn.com/i/headshots/nba/players/full/{add.playerId}.png" '
-                            f'alt="{escape(add.name, quote=True)}" loading="lazy" style="width:clamp(48px,5.5vw,100px);height:80px;object-fit:contain;flex-shrink:0;">'
-                            f'<div><div style="font-size:22px;font-weight:700;letter-spacing:-.4px;">{escape(add.name)}</div>'
-                            '<div style="font-size:16px;font-weight:650;color:#28a745;text-align:center;">ADD</div></div></div>'
-                            '<span style="font-size:38px;opacity:.6;">⇄</span>'
-                            '<div style="display:flex;flex-direction:row-reverse;align-items:center;gap:8px;min-width:0;flex:0 1 auto;">'
+                            f'alt="{escape(add.name, quote=True)}" loading="lazy" style="width:64px;max-width:100%;height:54px;object-fit:contain;">'
+                            f'<div><div style="font-size:14px;font-weight:700;line-height:1.3;min-height:36px;overflow-wrap:anywhere;">{escape(add.name)}</div>'
+                            '<div style="font-size:11px;font-weight:650;color:#28a745;text-align:center;">ADD</div></div></div>'
+                            '<span style="font-size:24px;opacity:.6;text-align:center;">⇄</span>'
+                            '<div style="display:flex;flex-direction:column;align-items:center;gap:4px;min-width:0;text-align:center;">'
                             f'<img src="https://a.espncdn.com/i/headshots/nba/players/full/{drop.playerId}.png" '
-                            f'alt="{escape(drop.name, quote=True)}" loading="lazy" style="width:clamp(48px,5.5vw,100px);height:80px;object-fit:contain;flex-shrink:0;">'
-                            f'<div><div style="font-size:22px;font-weight:700;letter-spacing:-.4px;">{escape(drop.name)}</div>'
-                            '<div style="font-size:16px;font-weight:650;color:#dc3545;text-align:center;">DROP</div></div></div></div>'
-                            '<div style="text-align:center;">'
-                            f'<p style="font-size:14px;margin:12px 0 20px;">{escape(lineup_note)}</p>'
-                            f'<p><span style="color:#28a745;">Helps:</span> {escape(", ".join(rec["helps"]) or "None")}</p>'
-                            f'<p><span style="color:#dc3545;">Hurts:</span> {escape(", ".join(rec["hurts"]) or "None")}</p>'
-                            f'<p style="font-size:14px;opacity:.6;margin-top:20px;">'
-                            f'{escape(drop.name)}: {drop_note}</p></div>', unsafe_allow_html=True)
-                        with st.expander("Projected category changes and legal lineup"):
+                            f'alt="{escape(drop.name, quote=True)}" loading="lazy" style="width:64px;max-width:100%;height:54px;object-fit:contain;">'
+                            f'<div><div style="font-size:14px;font-weight:700;line-height:1.3;min-height:36px;overflow-wrap:anywhere;">{escape(drop.name)}</div>'
+                            '<div style="font-size:11px;font-weight:650;color:#dc3545;text-align:center;">DROP</div></div></div></div>'
+                            '<div class="signing-summary" style="text-align:center;">'
+                            f'<p style="font-size:16px;font-weight:700;margin:8px 0 4px;color:#28a745;">'
+                            f'Weekly impact: +{100 * rec["gain"] / len(CATEGORIES):.2f} pts</p>'
+                            f'<p style="font-size:11px;line-height:1.5;opacity:.7;margin:0 0 10px;">'
+                            f'Matchup fit (0–100): {100 * objective(rec["before"], raw_team["comparison"]["opponent"]) / len(CATEGORIES):.1f}'
+                            f' → {100 * objective(rec["totals"], raw_team["comparison"]["opponent"]) / len(CATEGORIES):.1f}'
+                            ' · Higher impact = greater weekly improvement; not a win probability.</p>'
+                            f'<p class="signing-lineup-note" style="font-size:12px;line-height:1.5;margin:10px 0 12px;">{escape(lineup_note)}</p>'
+                            f'<p style="font-size:12px;line-height:1.5;margin:8px 0;"><span style="color:#28a745;">Helps:</span> {escape(", ".join(rec["helps"]) or "None")}</p>'
+                            f'<p style="font-size:12px;line-height:1.5;margin:8px 0;"><span style="color:#dc3545;">Hurts:</span> {escape(", ".join(rec["hurts"]) or "None")}</p>'
+                            f'<p class="signing-drop-note" style="font-size:11px;opacity:.6;margin-top:12px;">'
+                            f'{escape(drop.name)}: {drop_note}</p></div></div>', unsafe_allow_html=True)
+                        with st.expander("Category changes & lineup"):
                             side = "home" if team.team_id == box.home_team.team_id else "away"
                             base = rec["before"]
                             st.dataframe(pd.DataFrame([{"Category": cat, "Before": base[cat], "After": rec["totals"][cat],
                                                          "Change": rec["totals"][cat] - base[cat]} for cat in CATEGORIES]), hide_index=True,
                                          column_config={name: st.column_config.NumberColumn(format="%.2f")
                                                         for name in ("Before", "After", "Change")})
-                            st.write(" · ".join(f"{slot}: {p.name}" for p, slot in rec["lineup"]))
-        st.caption("Estimates use the same player averages as Projected. Future projected contributions of the released player are removed. No future adds are assumed. ESPN eligibility and availability can change.")
+                            for scoring_day, daily_lineup in rec["weekly_plan"].items():
+                                st.write(f"Day {scoring_day}: " + " · ".join(f"{slot}: {p.name}" for p, slot in daily_lineup))
+        st.caption("Compares legal daily lineups through the end of the matchup, with and without each swap. Only active-lineup games count. Uses season averages or validated ML; current OUT/IR players stay excluded. Assumes the new roster is kept with no further adds. Whole-week category optimization is approximate. ESPN availability can change.")
     except Exception as error:
         st.warning(f"Win Plan unavailable: {error}")

@@ -1,8 +1,27 @@
 import unittest
-from power import CATEGORIES, calculate_power, weekly_record
+from types import SimpleNamespace
+from unittest.mock import patch
+from power import CATEGORIES, calculate_power, calculate_roster_power, weekly_record
+from projections import COUNTS
 
 
 class PowerTests(unittest.TestCase):
+    def test_roster_power_excludes_out_and_injured_reserve(self):
+        available = [SimpleNamespace(lineupSlot="PG", injuryStatus="ACTIVE"),
+                     SimpleNamespace(lineupSlot="BE", injuryStatus="DAY_TO_DAY")]
+        excluded = [SimpleNamespace(lineupSlot="BE", injuryStatus="OUT"),
+                    SimpleNamespace(lineupSlot="IR", injuryStatus="ACTIVE"),
+                    SimpleNamespace(lineupSlot="IL", injuryStatus="ACTIVE"),
+                    SimpleNamespace(lineupSlot="IL+", injuryStatus="ACTIVE"),
+                    SimpleNamespace(lineupSlot="BE", injuryStatus="INJURED_RESERVE")]
+        team = SimpleNamespace(team_name="A", roster=available + excluded)
+        with patch("projections.averages", return_value=(dict.fromkeys(COUNTS, 10), "Season")) as averages:
+            result = calculate_roster_power([team], 2027).iloc[0]
+        self.assertEqual(averages.call_count, 2)
+        self.assertEqual(result.players_used, 2)
+        self.assertEqual(result.PTS_value, 10)
+        self.assertEqual(result.power_score, 50)
+
     def record(self, week, team, value, turnovers):
         return {"week": week, "team_name": team, **dict.fromkeys(CATEGORIES, value), "TO": turnovers}
 

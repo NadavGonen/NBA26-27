@@ -5,3 +5,4 @@ __pycache__/
 .env
 .ml_cache/
 .records_cache/
+.forecast_history/
