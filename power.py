@@ -5,6 +5,23 @@ import pandas as pd
 CATEGORIES = ("PTS", "REB", "AST", "STL", "BLK", "3PM", "FG%", "FT%", "TO")
 
 
+def category_win_counts(records, team_name):
+    """Count category wins against each completed matchup's actual opponent."""
+    from projections import category_winner
+
+    matchups = {(row["Week"], row["Team"], row["Opponent"]): row for row in records}
+    wins = dict.fromkeys(CATEGORIES, 0)
+    for (week, team, opponent), own in matchups.items():
+        if team != team_name:
+            continue
+        rival = matchups.get((week, opponent, team))
+        if rival is None:
+            continue
+        for cat in CATEGORIES:
+            wins[cat] += category_winner(own.get(cat), rival.get(cat), cat) == 1
+    return wins
+
+
 def excluded_from_power(player):
     return (str(getattr(player, "lineupSlot", "")).upper() in ("IR", "IL", "IL+")
             or str(getattr(player, "injuryStatus", "")).upper() in ("OUT", "IR", "INJURED_RESERVE"))

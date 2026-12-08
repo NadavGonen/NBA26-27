@@ -77,17 +77,15 @@ def render_records(snapshot):
     if snapshot.get("record_errors"):
         st.warning("Some weeks could not be loaded: " + ", ".join(map(str, snapshot["record_errors"])))
 
-    def holders(data, include_score=False):
+    def holders(data):
         parts = []
         colors = st.session_state.get("TEAM_COLORS", {})
         def colored_team(name):
             color = escape(colors.get(name, "inherit"), quote=True)
             return f'<span style="color:{color};font-size:14px;font-weight:700;">{escape(short_name(name))}</span>'
         for _, row in data.sort_values(["Week", "Team"]).iterrows():
-            score = f" · {int(row.Wins)}–{int(row.Losses)}" if include_score else ""
-            parts.append(f'<div class="record-meta">Week {int(row.Week)}{score}</div>'
-                         f'<div style="font-size:14px;font-weight:400;">{colored_team(row.Team)}'
-                         f' vs {colored_team(row.Opponent)}</div>')
+            parts.append(f'<div class="record-meta">Week {int(row.Week)}</div>'
+                         f'<div>{colored_team(row.Team)}</div>')
         return '<div style="height:6px;"></div>'.join(parts)
 
     def card(label, value, details, gold=False):

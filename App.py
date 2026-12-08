@@ -8,7 +8,7 @@ import altair as alt
 from espn_api.basketball import League
 import plotly.express as px
 from projections import load_projections, category_winner, category_score, remaining_matchup_periods
-from power import calculate_roster_power
+from power import calculate_roster_power, category_win_counts
 from records_view import capture_records, render_records, short_name
 from win_plan import render_win_plan
 from roster_analysis import analyze_rosters, render_roster_analysis
@@ -498,7 +498,8 @@ with tabs[0]:
         from html import escape
         st.markdown(f'<h2 style="text-align:center;color:{team_hex};">{escape(selected_team)}</h2>', unsafe_allow_html=True)
         df_cat_scores = st.session_state.get("df_team_scores")
-        if df_cat_scores is not None and not df_cat_scores.empty and "power_score" in df_cat_scores:
+        if (df_cat_scores is not None and "power_score" in df_cat_scores
+                and selected_team in df_cat_scores.team_name.values):
             categories = ["PTS", "REB", "AST", "STL", "BLK", "3PM", "FG%", "FT%", "TO"]
             df_cat_scores = df_cat_scores.copy()
             selected = df_cat_scores[df_cat_scores.team_name == selected_team].iloc[0]
@@ -551,6 +552,47 @@ with tabs[0]:
                 st.plotly_chart(league_fig, use_container_width=True, config={"displayModeBar": False})
         else:
             st.info("Refresh data to calculate power ratings from player averages.")
+
+        snapshot = st.session_state.get("projection_data", {})
+        records = snapshot.get("records", [])
+        league_wins = {name: category_win_counts(records, name.strip()) for name in teams_list}
+        wins = league_wins[selected_team]
+        cards = "".join(
+            f'<div class="category-win-card"><b>{category}</b><strong>{count}</strong>'
+            f'<span>{"win" if count == 1 else "wins"}</span></div>'
+            for category, count in wins.items()
+        )
+        leader_cards = []
+        for category in wins:
+            count = max(counts[category] for counts in league_wins.values())
+            leaders = [
+                f'<div class="category-win-team" style="color:{team_colors.get(name, "#1f77b4")};">'
+                f'{escape(name)}</div>'
+                for name, counts in league_wins.items() if count > 0 and counts[category] == count
+            ]
+            leader_cards.append(
+                f'<div class="category-win-card"><b>{category}</b>'
+                f'<strong>{count}</strong>'
+                f'<span>{"win" if count == 1 else "wins"}</span>'
+                f'<div class="category-win-teams">{"".join(leaders) or "—"}</div></div>'
+            )
+        st.html("""
+<style>
+.category-win-grid {display:grid;grid-template-columns:repeat(9,minmax(0,1fr));gap:10px;padding-bottom:8px;}
+.category-win-card {text-align:center;border:1px solid #80808045;border-radius:12px;padding:12px 4px;}
+.category-win-card strong {display:block;font-size:26px;line-height:1.3;}
+.category-win-card span {font-size:12px;}
+.category-win-card:has(.category-win-teams) {display:flex;flex-direction:column;}
+.category-win-teams {padding-top:8px;}
+.category-win-team {font-size:13px;font-weight:700;overflow-wrap:anywhere;margin:5px 0;}
+@media(max-width:850px) {.category-win-grid {grid-template-columns:repeat(3,minmax(0,1fr));}}
+</style>
+<h3 style="text-align:center;">Season Wins by Category</h3>
+""" + f'<div class="category-win-grid">{cards}</div>')
+        st.html('<h3 style="text-align:center;">Most Wins by Category · League Leaders</h3>'
+                f'<div class="category-win-grid">{"".join(leader_cards)}</div>')
+        if snapshot.get("record_errors"):
+            st.caption("Some completed matchups could not be loaded. Counts may be incomplete.")
 
     else:
         st.info("Please click the 'Load / Refresh Data' button above to load the league table.")

@@ -374,6 +374,7 @@ def recommend(league, box, team, snapshot, raw, free, now):
     opponent_remaining = {k: sum(r[k] for r in opponent_rows) for k in COUNTS}
     raw_team["comparison"] = {"totals": no_add, "opponent": opponent,
                               "weekly_gains": weekly_gains,
+                              "per_game": avg,
                               "current": {cat: number(getattr(box, side + "_stats", {}), cat) for cat in CATEGORIES},
                               "opponent_current": {cat: number(getattr(box, other + "_stats", {}), cat) for cat in CATEGORIES},
                               "statuses": category_statuses(no_add, opponent, own_remaining, opponent_remaining),
@@ -399,7 +400,7 @@ def recommendation_state(raw, free, roster, day, now):
 def cached_recommend(_league, _box, _team, _snapshot, _raw, _free, league_id, season, week, day, team_id,
                      projection_stamp, model_stamp, injury_stamp, state_stamp):
     # Comparison schema v2 includes actual matchup totals.
-    schema_version = 5
+    schema_version = 6
     return recommend(_league, _box, _team, _snapshot, _raw, _free, datetime.now(timezone.utc))
 
 
@@ -407,13 +408,19 @@ def cached_recommend(_league, _box, _team, _snapshot, _raw, _free, league_id, se
 def render_player_comparison(team, lineup, context, week, day, free):
     statuses = context["statuses"]
     st.markdown('<h4 style="text-align:center;">Compare players</h4>', unsafe_allow_html=True)
-    st.caption("Add or remove players from your roster and available free agents. Values are projected contributions for today.")
+    st.caption("Compare projected contributions for today. When a player has no daily projection, the table shows their usual per-game stats when available.")
     today = context["today"]
+    per_game = context["per_game"]
     roster_ids = {p.playerId for p in team.roster}
     players = {p.playerId: p for p in team.roster}
     weekly_gains = context["weekly_gains"]
-    players.update({p.playerId: p for p in free
-                    if p.playerId in weekly_gains and p.playerId in today and p.playerId not in roster_ids})
+    market_today = {p.playerId: p for p in free
+                    if p.playerId in weekly_gains and p.playerId in today and p.playerId not in roster_ids}
+    market_off_day = {p.playerId: p for p in free
+                      if p.playerId not in roster_ids and p.playerId in per_game
+                      and game_time(p, day) is None}
+    players.update(market_today)
+    players.update(market_off_day)
     starters = [p.playerId for p, _ in lineup if p.playerId in today]
     bench = [p.playerId for p in team.roster if p.playerId in today and p.playerId not in starters]
     defaults = starters[:1] + bench[:1]
@@ -441,22 +448,23 @@ def render_player_comparison(team, lineup, context, week, day, free):
     with left:
         with st.container(border=True, key="compare_market_picker"):
             st.markdown("**Waiver / Free agents**")
-            ranked_free = weekly_candidate_order({pid: p for pid, p in players.items() if pid not in roster_ids}, weekly_gains)
+            ranked_free = weekly_candidate_order(market_today, weekly_gains)
+            ranked_free += sorted(market_off_day, key=lambda pid: (market_off_day[pid].name.casefold(), pid))
             free_selected = st.multiselect(
                 "Available players", ranked_free,
                 format_func=lambda pid: players[pid].name,
                 placeholder="Type a player's name to search…", key=prefix + "_market")
-            st.caption("Only players with a remaining projected game today · Sorted by weekly swap value, including the released player and legal daily lineups.")
+            st.caption("Players with a projection today are sorted by weekly swap value. Players without a game today follow alphabetically.")
     with right:
         selected = own_selected + free_selected
         if not selected:
             st.info("Add players above to build your comparison.")
             return
         rows = []
-        unavailable = []
         for pid in selected:
             player = players[pid]
-            stats = shooting(today[pid]) if pid in today else dict.fromkeys(CATEGORIES)
+            counts = today.get(pid, per_game.get(pid))
+            stats = shooting(counts) if counts is not None else dict.fromkeys(CATEGORIES)
             availability = ""
             if pid not in today:
                 date = game_time(player, day)
@@ -471,10 +479,6 @@ def render_player_comparison(team, lineup, context, week, day, free):
             rows.append({"Player": player.name + (" · FA" if pid not in roster_ids else "")
                          + (f" · {availability}" if availability else ""),
                          **{cat: stats[cat] for cat in CATEGORIES}})
-            if pid not in today:
-                unavailable.append(player.name)
-        if unavailable:
-            st.caption("No remaining projected game today (—): " + ", ".join(unavailable))
         player_count = len(rows)
         rows.extend({"Player": label, **{cat: values[cat] for cat in CATEGORIES}} for label, values in (
             ("Your team · Current", context["current"]),
