@@ -62,14 +62,11 @@ def build_league() -> League:
 def load_league_data():
     league = build_league()
     league.fetch_league()
-    settings = league.settings
-    reg_season_limit = getattr(settings, "reg_season_count", 19)
 
     # 1. שליפת השבוע הנוכחי המדויק
     current_week = getattr(league, "currentMatchupPeriod", 1)
 
     team_rows = []
-    matchup_rows = []
     player_rows = []
 
     for team in league.teams:
@@ -106,33 +103,7 @@ def load_league_data():
                 "raw_stats": stats
             })
 
-        # --- שליפת משחקי הלו"ז ---
-        for week_idx, game in enumerate(getattr(team, "schedule", []), start=1):
-            is_playoff_game = week_idx > reg_season_limit
-            h_score = getattr(game, "home_final_score", 0) or 0
-            a_score = getattr(game, "away_final_score", 0) or 0
-
-            home_team_obj = getattr(game, "home_team", None)
-            away_team_obj = getattr(game, "away_team", None)
-            home_team_name = getattr(home_team_obj, "team_name", "") if home_team_obj else ""
-
-            is_home = (home_team_name == team.team_name)
-            team_score = h_score if is_home else a_score
-            opp_score = a_score if is_home else h_score
-            opponent = away_team_obj if is_home else home_team_obj
-
-            matchup_rows.append({
-                "week": week_idx,
-                "team_name": team.team_name,
-                "opponent_name": getattr(opponent, "team_name", "BYE") if opponent else "BYE",
-                "team_score": team_score,
-                "opponent_score": opp_score,
-                "win": int(team_score > opp_score) if (team_score > 0 or opp_score > 0) else 0,
-                "is_playoff": is_playoff_game
-            })
-
     df_teams = pd.DataFrame(team_rows)
-    df_matchups = pd.DataFrame(matchup_rows)
     df_players = pd.DataFrame(player_rows)
 
     # --- 2. בניית טבלת ניצחונות הקטגוריות השבועית (Week Score Matrix) ---
@@ -144,39 +115,28 @@ def load_league_data():
             if w < current_week:
                 record_rows.extend(capture_records(w, boxes))
             for box in boxes:
+                if not hasattr(box.home_team, "team_name") or not hasattr(box.away_team, "team_name"):
+                    continue
                 h_name = box.home_team.team_name.strip()
                 a_name = box.away_team.team_name.strip()
 
                 h_cat_wins = int(getattr(box, 'home_wins', 0))
                 a_cat_wins = int(getattr(box, 'away_wins', 0))
 
-                score_records.append({"Week": f"Week {w}", "Team": h_name, "Category Wins": h_cat_wins})
-                score_records.append({"Week": f"Week {w}", "Team": a_name, "Category Wins": a_cat_wins})
+                score_records.append({"Week": w, "Team": h_name, "Opponent": a_name, "Category Wins": h_cat_wins})
+                score_records.append({"Week": w, "Team": a_name, "Opponent": h_name, "Category Wins": a_cat_wins})
         except Exception as err:
             if w < current_week:
                 record_errors.append(w)
 
-    df_scores_raw = pd.DataFrame(score_records)
-    if not df_scores_raw.empty:
-        df_week_scores = df_scores_raw.pivot(index="Team", columns="Week", values="Category Wins").fillna(0).astype(int)
-        valid_cols = [f"Week {w}" for w in range(1, current_week + 1) if f"Week {w}" in df_week_scores.columns]
-        df_week_scores = df_week_scores[valid_cols]
+    weekly_matchups = pd.DataFrame(score_records, columns=["Week", "Team", "Opponent", "Category Wins"])
+    if not weekly_matchups.empty:
+        df_week_scores = weekly_matchups.pivot(index="Team", columns="Week", values="Category Wins").fillna(0).astype(int)
+        df_week_scores.columns = [f"Week {week}" for week in df_week_scores.columns]
         df_week_scores.index.name = None
         df_week_scores.columns.name = None
     else:
         df_week_scores = pd.DataFrame()
-
-    # סינון שבועות עתידיים ב-df_matchups
-    if not df_matchups.empty:
-        active_weeks = df_matchups.groupby("week").apply(
-            lambda w: (w["team_score"].sum() > 0 or w["opponent_score"].sum() > 0)
-        )
-        valid_weeks = active_weeks[active_weeks].index.tolist()
-
-        if not valid_weeks:
-            valid_weeks = [1]
-
-        df_matchups = df_matchups[df_matchups["week"].isin(valid_weeks)].reset_index(drop=True)
 
     df_team_scores = calculate_roster_power(league.teams, league.year)
 
@@ -186,7 +146,7 @@ def load_league_data():
     projection_data["records"] = record_rows
     projection_data["record_errors"] = record_errors
     projection_data["player_records"] = load_player_records(league, league.league_id, league.year, int(league.current_week))
-    return df_teams, df_matchups, df_players, df_team_scores, current_week, df_week_scores, projection_data
+    return df_teams, weekly_matchups, df_players, df_team_scores, current_week, df_week_scores, projection_data
 
 
 # מילון צבעים קבוע לכל הקבוצות בליגה
@@ -206,7 +166,6 @@ if "TEAM_COLORS" not in st.session_state:
 
 if "df_teams" not in st.session_state:
     st.session_state["df_teams"] = None
-    st.session_state["df_matchups"] = None
     st.session_state["df_players"] = None
     st.session_state["df_team_scores"] = None
     st.session_state["current_week"] = 1
@@ -238,7 +197,7 @@ with st.container(key="dashboard_refresh"):
             if df_t is not None and not df_t.empty:
                 df_t["color"] = df_t["team_name"].map(st.session_state["TEAM_COLORS"]).fillna("#333333")
             st.session_state["df_teams"] = df_t
-            st.session_state["df_matchups"] = df_m
+            st.session_state["weekly_matchups"] = df_m
             st.session_state["df_players"] = df_p
             st.session_state["df_team_scores"] = df_s
             st.session_state["current_week"] = curr_w
@@ -261,13 +220,13 @@ if existing_projection:
             existing_projection.update(load_projections(league))
     except Exception as error:
         st.warning(f"Could not refresh the projection snapshot; previous data preserved. {error}")
-if st.session_state["df_teams"] is None:
+if st.session_state["df_teams"] is None or "weekly_matchups" not in st.session_state:
     try:
         df_t, df_m, df_p, df_s, curr_w, df_ws, projection_data = load_league_data()
         if df_t is not None and not df_t.empty:
             df_t["color"] = df_t["team_name"].map(st.session_state["TEAM_COLORS"]).fillna("#333333")
         st.session_state["df_teams"] = df_t
-        st.session_state["df_matchups"] = df_m
+        st.session_state["weekly_matchups"] = df_m
         st.session_state["df_players"] = df_p
         st.session_state["df_team_scores"] = df_s
         st.session_state["current_week"] = curr_w
@@ -552,6 +511,82 @@ with tabs[0]:
                 st.plotly_chart(league_fig, use_container_width=True, config={"displayModeBar": False})
         else:
             st.info("Refresh data to calculate power ratings from player averages.")
+
+        matchups = st.session_state.get("weekly_matchups")
+        weekly_wins = (matchups.loc[matchups["Team"] == selected_team].sort_values("Week")
+                       if matchups is not None else pd.DataFrame())
+        if not weekly_wins.empty:
+            opponent_colors = team_colors.copy()
+            available_colors = (color for color in px.colors.qualitative.Dark24
+                                if color.lower() not in {value.lower() for value in team_colors.values()})
+            for opponent in sorted(set(matchups["Opponent"]) - opponent_colors.keys()):
+                opponent_colors[opponent] = next(available_colors, "#a6a6a6")
+            bar_colors = weekly_wins["Opponent"].map(opponent_colors).tolist()
+
+            chart_column, summary_column = st.columns(2, gap="small")
+            with chart_column:
+                weekly_wins_fig = px.bar(weekly_wins, x="Week", y="Category Wins", text="Category Wins",
+                                         hover_data=["Opponent"])
+                weekly_wins_fig.update_traces(marker_color=bar_colors, textposition="outside", cliponaxis=False)
+                weekly_wins_fig.update_layout(
+                    title=dict(text="Weekly Category Wins", x=0.5, xanchor="center", y=0.96, yanchor="top"),
+                    height=360,
+                    showlegend=False, paper_bgcolor="#f7f8fa", plot_bgcolor="#f7f8fa",
+                    margin=dict(l=45, r=45, t=70, b=45),
+                )
+                weekly_wins_fig.update_xaxes(tickmode="array", tickvals=weekly_wins["Week"].tolist())
+                weekly_wins_fig.update_yaxes(range=[0, 10], dtick=1)
+                weekly_average = weekly_wins["Category Wins"].mean()
+                average_label = f"{weekly_average:.2f}".rstrip("0").rstrip(".")
+                weekly_wins_fig.add_annotation(
+                    text=f"Average: {average_label}", showarrow=False, font=dict(size=12),
+                    x=0.5, xref="paper", xanchor="center",
+                    y=1, yref="paper", yanchor="bottom", yshift=10,
+                )
+                weekly_wins_fig.add_hline(
+                    y=weekly_average, line=dict(color="#26364b", width=1, dash="dash"), opacity=0.5,
+                )
+                st.plotly_chart(weekly_wins_fig, use_container_width=True, config={"displayModeBar": False})
+
+            opponent_averages = weekly_wins.groupby("Opponent")["Category Wins"].mean()
+            opponent_cards = []
+            for title, average in (
+                ("Highest Avg", opponent_averages.max()),
+                ("Lowest Avg", opponent_averages.min()),
+            ):
+                card = [f'<div class="opponent-average-card"><strong>{title}</strong>']
+                if opponent_averages.empty:
+                    card.append('<div class="opponent-average-note">No matchups with identified opponents.</div>')
+                else:
+                    display_average = f"{average:.2f}".rstrip("0").rstrip(".")
+                    card.append(f'<div class="opponent-average-value">{display_average}</div>')
+                    for opponent in opponent_averages.index[opponent_averages == average]:
+                        color = opponent_colors[opponent]
+                        card.append(
+                            f'<div class="opponent-average-team">'
+                            f'<strong style="color:{color};">{escape(opponent)}</strong></div>'
+                        )
+                card.append("</div>")
+                opponent_cards.append("".join(card))
+            summary_column.html("""
+<style>
+.opponent-average-heading {text-align:center;font-size:16px;margin:0 0 10px;}
+.opponent-average-grid {
+    display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;
+    align-items:start;max-width:612px;margin:0 auto;
+}
+.opponent-average-card {
+    padding:10px 12px;border:1px solid #80808045;border-radius:10px;
+    background:rgba(248,250,252,.94);text-align:center;overflow-wrap:anywhere;
+}
+.opponent-average-value {font-size:26px;font-weight:700;line-height:1.2;margin:4px 0 2px;}
+.opponent-average-note {font-size:12px;opacity:.72;}
+.opponent-average-team {font-size:13px;margin-top:2px;}
+</style>
+<h3 class="opponent-average-heading">Category Wins by Opponent</h3>
+""" + f'<div class="opponent-average-grid">{"".join(opponent_cards)}</div>')
+        else:
+            st.info("Weekly category wins are unavailable for this team.")
 
         snapshot = st.session_state.get("projection_data", {})
         records = snapshot.get("records", [])
