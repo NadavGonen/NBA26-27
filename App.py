@@ -1,5 +1,8 @@
 import os
+from inspect import signature
 import time
+from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
 from html import escape
 import streamlit as st
 import streamlit.components.v1 as components
@@ -7,9 +10,11 @@ import pandas as pd
 import altair as alt
 from espn_api.basketball import League
 import plotly.express as px
-from projections import load_projections, category_winner, category_score, remaining_matchup_periods
-from power import calculate_roster_power, category_win_counts
+from matchup_history import tracked_projections, save_finals
+from projections import category_winner, category_score, remaining_matchup_periods
+from power import calculate_roster_power, standing_rows, CATEGORIES
 from records_view import capture_records, render_records, short_name
+from matchup_cards import week_picker, matchup_cards
 from win_plan import render_win_plan
 from roster_analysis import analyze_rosters, render_roster_analysis
 from trades import build_trade_model, render_trades
@@ -49,8 +54,20 @@ def project_matchup(league, box, week, category_totals=None):
 # region 1: DATA FETCHING & COMPUTATION
 # ==========================================
 
-@st.cache_resource
-def build_league() -> League:
+@contextmanager
+def timed(stage):
+    start = time.perf_counter()
+    try:
+        yield
+    finally:
+        print(f"[dashboard] {stage}: {time.perf_counter() - start:.3f}s", flush=True)
+
+
+def build_league():
+    return st.session_state["league"]
+
+
+def new_league() -> League:
     espn_s2 = os.getenv("ESPN_S2")
     swid = os.getenv("SWID")
 
@@ -59,9 +76,11 @@ def build_league() -> League:
     return League(league_id=LEAGUE_ID, year=YEAR)
 
 
+@st.cache_data(ttl=120, max_entries=1, show_spinner=False)
 def load_league_data():
-    league = build_league()
-    league.fetch_league()
+    # League fetches its teams and rosters in the constructor.
+    with timed("ESPN league"):
+        league = new_league()
 
     # 1. שליפת השבוע הנוכחי המדויק
     current_week = getattr(league, "currentMatchupPeriod", 1)
@@ -109,29 +128,34 @@ def load_league_data():
     # --- 2. בניית טבלת ניצחונות הקטגוריות השבועית (Week Score Matrix) ---
     score_records = []
     record_rows, record_errors = [], []
-    for w in range(1, current_week + 1):
+
+    def fetch_week(week):
+        with timed(f"ESPN week {week}"):
+            return league.box_scores(week)
+
+    # Keep the original week order and isolate failures to the affected week.
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        weeks = {w: pool.submit(fetch_week, w) for w in range(1, current_week + 1)}
+    for w, future in weeks.items():
         try:
-            boxes = league.box_scores(w)
+            boxes = future.result()
             if w < current_week:
                 record_rows.extend(capture_records(w, boxes))
+                try:
+                    save_finals(league, w, boxes)
+                except Exception as error:
+                    print(f"[dashboard] Matchup archive week {w}: {error}", flush=True)
             for box in boxes:
                 if not hasattr(box.home_team, "team_name") or not hasattr(box.away_team, "team_name"):
                     continue
-                h_name = box.home_team.team_name.strip()
-                a_name = box.away_team.team_name.strip()
-
-                h_cat_wins = int(getattr(box, 'home_wins', 0))
-                a_cat_wins = int(getattr(box, 'away_wins', 0))
-
-                score_records.append({"Week": w, "Team": h_name, "Opponent": a_name, "Category Wins": h_cat_wins})
-                score_records.append({"Week": w, "Team": a_name, "Opponent": h_name, "Category Wins": a_cat_wins})
+                score_records.extend(standing_rows(box, w, current_week))
         except Exception as err:
             if w < current_week:
                 record_errors.append(w)
 
-    weekly_matchups = pd.DataFrame(score_records, columns=["Week", "Team", "Opponent", "Category Wins"])
+    weekly_matchups = pd.DataFrame(score_records, columns=["Week", "Team", "Opponent", "Category Wins", *CATEGORIES])
     if not weekly_matchups.empty:
-        df_week_scores = weekly_matchups.pivot(index="Team", columns="Week", values="Category Wins").fillna(0).astype(int)
+        df_week_scores = weekly_matchups.pivot(index="Team", columns="Week", values="Category Wins").fillna(0)
         df_week_scores.columns = [f"Week {week}" for week in df_week_scores.columns]
         df_week_scores.index.name = None
         df_week_scores.columns.name = None
@@ -140,13 +164,11 @@ def load_league_data():
 
     df_team_scores = calculate_roster_power(league.teams, league.year)
 
-    projection_data = load_projections(league)
-    projection_data["roster_analysis"] = analyze_rosters(league.teams, league.year)
-    projection_data["trade_model"] = build_trade_model(league.teams, league.year)
+    with timed("projections"):
+        projection_data = tracked_projections(league)
     projection_data["records"] = record_rows
     projection_data["record_errors"] = record_errors
-    projection_data["player_records"] = load_player_records(league, league.league_id, league.year, int(league.current_week))
-    return df_teams, weekly_matchups, df_players, df_team_scores, current_week, df_week_scores, projection_data
+    return league, df_teams, weekly_matchups, df_players, df_team_scores, current_week, df_week_scores, projection_data
 
 
 # מילון צבעים קבוע לכל הקבוצות בליגה
@@ -190,21 +212,23 @@ with st.container(key="dashboard_refresh"):
     with identity_column:
         identity_picker = st.empty()
     with refresh_column:
-        refresh_clicked = st.button("Refresh data", icon=":material/refresh:", key="refresh_data", use_container_width=True)
-    if refresh_clicked:
-        with st.spinner("Fetching data from ESPN API..."):
-            df_t, df_m, df_p, df_s, curr_w, df_ws, projection_data = load_league_data()
+        refresh_clicked = st.button("Refresh data", icon=":material/refresh:", key="refresh_data", width="stretch")
+
+if refresh_clicked or "league" not in st.session_state or "PTS" not in st.session_state.get("weekly_matchups", {}):
+    try:
+        if refresh_clicked:
+            load_league_data.clear()
+        with timed("league snapshot including cache"), st.spinner("Fetching data from ESPN API..."):
+            league, df_t, df_m, df_p, df_s, curr_w, df_ws, projection_data = load_league_data()
             if df_t is not None and not df_t.empty:
                 df_t["color"] = df_t["team_name"].map(st.session_state["TEAM_COLORS"]).fillna("#333333")
-            st.session_state["df_teams"] = df_t
-            st.session_state["weekly_matchups"] = df_m
-            st.session_state["df_players"] = df_p
-            st.session_state["df_team_scores"] = df_s
-            st.session_state["current_week"] = curr_w
-            st.session_state["projection_data"] = projection_data
-            st.session_state["df_week_scores"] = df_ws
-        st.success("Data loaded successfully!")
-        st.rerun()
+            st.session_state.update(league=league, df_teams=df_t, weekly_matchups=df_m,
+                                    df_players=df_p, df_team_scores=df_s, current_week=curr_w,
+                                    projection_data=projection_data, df_week_scores=df_ws)
+    except Exception as error:
+        st.warning(f"Could not load data. Please click 'Refresh data' to retry. Error: {error}")
+        if "league" not in st.session_state:
+            st.stop()
 
 injury_latest = latest_injuries()
 
@@ -217,24 +241,9 @@ if existing_projection:
         expected_injury_stamp = (injury_latest or {}).get("checked_at", "")
         if (existing_projection.get("ml_stamp", "") != expected_model_stamp or
                 existing_projection.get("injury_stamp", "") != expected_injury_stamp):
-            existing_projection.update(load_projections(league))
+            existing_projection.update(tracked_projections(league))
     except Exception as error:
         st.warning(f"Could not refresh the projection snapshot; previous data preserved. {error}")
-if st.session_state["df_teams"] is None or "weekly_matchups" not in st.session_state:
-    try:
-        df_t, df_m, df_p, df_s, curr_w, df_ws, projection_data = load_league_data()
-        if df_t is not None and not df_t.empty:
-            df_t["color"] = df_t["team_name"].map(st.session_state["TEAM_COLORS"]).fillna("#333333")
-        st.session_state["df_teams"] = df_t
-        st.session_state["weekly_matchups"] = df_m
-        st.session_state["df_players"] = df_p
-        st.session_state["df_team_scores"] = df_s
-        st.session_state["current_week"] = curr_w
-        st.session_state["df_week_scores"] = df_ws
-        st.session_state["projection_data"] = projection_data
-    except Exception as e:
-        st.warning(f"Could not auto-load data yet. Please click 'Load / Refresh Data'. Error: {e}")
-
 # endregion
 
 # region 2: APP TABS & VIEWS
@@ -288,16 +297,36 @@ if identity_data is not None and not identity_data.empty:
 snapshot_to_track = st.session_state.get("projection_data")
 if snapshot_to_track:
     try:
-        save_daily_forecasts(snapshot_to_track, LEAGUE_ID, YEAR, int(build_league().current_week))
-        save_white_thomas_forecasts(build_league())
+        with timed("forecast archive"):
+            save_daily_forecasts(snapshot_to_track, LEAGUE_ID, YEAR, int(build_league().current_week))
+            save_white_thomas_forecasts(build_league())
     except (OSError, ValueError, KeyError) as error:
         st.warning(f"Forecast history could not be saved: {error}")
-tabs = st.tabs(["Standing", "Roster", "Matchup", "Trades", "Records", "Injuries", "Forecast accuracy"])
+# Keep selections when Streamlit removes widgets belonging to hidden tabs.
+for key in list(st.session_state):
+    if key.startswith(("matchup_choice_", "trade_", "records_", "compare_")) or key in (
+        "roster_team", "matchup_week", "review_team", "review_category", "injury_team_id", "injury_player_news"
+    ):
+        st.session_state[key] = st.session_state[key]
+
+track_tabs = "on_change" in signature(st.tabs).parameters
+tab_options = dict(key="dashboard_tab", on_change="rerun") if track_tabs else {}
+tabs = st.tabs(["Standing", "Roster", "Matchup", "Trades", "Records", "Injuries", "Forecast accuracy"],
+               **tab_options)
 
 # ------------------------------------------
 # region SUB-REGION: TAB 0 - STANDINGS
 # ------------------------------------------
-with tabs[0]:
+def show_standing():
+    st.html("""<style>
+.category-win-card {background-color:#f7f8fa;text-align:center;border:1px solid #80808045;border-radius:12px;padding:12px 4px;}
+.category-win-card > b {font-size:18px;}
+.category-win-card strong {display:block;font-size:30px;line-height:1.3;}
+.category-win-card span {font-size:12px;}
+.category-win-card:has(.category-win-teams) {display:flex;flex-direction:column;}
+.category-win-teams {padding-top:8px;}
+.category-win-team {font-size:13px;font-weight:700;overflow-wrap:anywhere;margin:5px 0;}
+</style>""")
     if st.session_state.get("df_teams") is not None and not st.session_state["df_teams"].empty:
         df_teams_raw = st.session_state["df_teams"].copy()
 
@@ -405,7 +434,7 @@ with tabs[0]:
                     for team_name in df_week_scores.index:
                         for col in df_week_scores.columns:
                             week_num = int(col.replace("Week ", "").strip())
-                            cat_wins = int(df_week_scores.loc[team_name, col])
+                            cat_wins = float(df_week_scores.loc[team_name, col])
                             history_records.append({
                                 "team_name": team_name,
                                 "week": week_num,
@@ -434,7 +463,7 @@ with tabs[0]:
                             tooltip=['team_name', 'week', alt.Tooltip('wins:Q', title='Total Cat Wins')]
                         ).add_params(selection).properties(height=380, background="#f7f8fa").configure_view(fill="#f7f8fa")
 
-                        event = st.altair_chart(chart, use_container_width=True, on_select="rerun",
+                        event = st.altair_chart(chart, width="stretch", on_select="rerun",
                                                key=f"standing_history_{st.session_state.get('user_team_id', '')}")
 
                         if event and "selection" in event and "team_select" in event["selection"]:
@@ -454,7 +483,6 @@ with tabs[0]:
         selected_team = selected_from_chart if selected_from_chart in teams_list else st.session_state.get("standing_selected_team", teams_list[0])
         st.session_state["standing_selected_team"] = selected_team
         team_hex = team_colors.get(selected_team, "#1f77b4")
-        from html import escape
         st.markdown(f'<h2 style="text-align:center;color:{team_hex};">{escape(selected_team)}</h2>', unsafe_allow_html=True)
         df_cat_scores = st.session_state.get("df_team_scores")
         if (df_cat_scores is not None and "power_score" in df_cat_scores
@@ -489,7 +517,7 @@ with tabs[0]:
                 category_fig.update_yaxes(categoryorder="array", categoryarray=ordered,
                                          autorange=False, range=[max(9, n) - 0.5, -0.5])
                 category_fig.update_xaxes(visible=False)
-                st.plotly_chart(category_fig, use_container_width=True, config={"displayModeBar": False})
+                st.plotly_chart(category_fig, width="stretch", config={"displayModeBar": False})
             with power_column:
                 st.markdown('<h3 style="text-align:left;font-size:24px;margin-bottom:12px;padding-left:60px;">Overall league power</h3>', unsafe_allow_html=True)
                 league_data = df_cat_scores.sort_values("power_score", ascending=False).copy()
@@ -508,7 +536,7 @@ with tabs[0]:
                 league_fig.update_yaxes(categoryorder="array", categoryarray=league_data.team_name.tolist(),
                                        autorange=False, range=[max(9, n) - 0.5, -0.5])
                 league_fig.update_xaxes(visible=False)
-                st.plotly_chart(league_fig, use_container_width=True, config={"displayModeBar": False})
+                st.plotly_chart(league_fig, width="stretch", config={"displayModeBar": False})
         else:
             st.info("Refresh data to calculate power ratings from player averages.")
 
@@ -546,7 +574,7 @@ with tabs[0]:
                 weekly_wins_fig.add_hline(
                     y=weekly_average, line=dict(color="#26364b", width=1, dash="dash"), opacity=0.5,
                 )
-                st.plotly_chart(weekly_wins_fig, use_container_width=True, config={"displayModeBar": False})
+                st.plotly_chart(weekly_wins_fig, width="stretch", config={"displayModeBar": False})
 
             opponent_averages = weekly_wins.groupby("Opponent")["Category Wins"].mean()
             opponent_cards = []
@@ -554,34 +582,28 @@ with tabs[0]:
                 ("Highest Avg", opponent_averages.max()),
                 ("Lowest Avg", opponent_averages.min()),
             ):
-                card = [f'<div class="opponent-average-card"><strong>{title}</strong>']
+                card = [f'<div class="category-win-card"><b>{title}</b>']
                 if opponent_averages.empty:
                     card.append('<div class="opponent-average-note">No matchups with identified opponents.</div>')
                 else:
                     display_average = f"{average:.2f}".rstrip("0").rstrip(".")
-                    card.append(f'<div class="opponent-average-value">{display_average}</div>')
+                    card.append(f'<strong>{display_average}</strong><div class="category-win-teams">')
                     for opponent in opponent_averages.index[opponent_averages == average]:
                         color = opponent_colors[opponent]
                         card.append(
-                            f'<div class="opponent-average-team">'
-                            f'<strong style="color:{color};">{escape(opponent)}</strong></div>'
+                            f'<div class="category-win-team" style="color:{color};">{escape(opponent)}</div>'
                         )
+                    card.append("</div>")
                 card.append("</div>")
                 opponent_cards.append("".join(card))
             summary_column.html("""
 <style>
 .opponent-average-heading {text-align:center;font-size:16px;margin:0 0 10px;}
 .opponent-average-grid {
-    display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;
-    align-items:start;max-width:612px;margin:0 auto;
+    display:grid;grid-template-columns:minmax(0,1fr);gap:10px;
+    max-width:300px;margin:0 auto;
 }
-.opponent-average-card {
-    padding:10px 12px;border:1px solid #80808045;border-radius:10px;
-    background:rgba(248,250,252,.94);text-align:center;overflow-wrap:anywhere;
-}
-.opponent-average-value {font-size:26px;font-weight:700;line-height:1.2;margin:4px 0 2px;}
 .opponent-average-note {font-size:12px;opacity:.72;}
-.opponent-average-team {font-size:13px;margin-top:2px;}
 </style>
 <h3 class="opponent-average-heading">Category Wins by Opponent</h3>
 """ + f'<div class="opponent-average-grid">{"".join(opponent_cards)}</div>')
@@ -589,11 +611,12 @@ with tabs[0]:
             st.info("Weekly category wins are unavailable for this team.")
 
         snapshot = st.session_state.get("projection_data", {})
-        records = snapshot.get("records", [])
-        league_wins = {name: category_win_counts(records, name.strip()) for name in teams_list}
+        completed = matchups[matchups["Week"] < st.session_state["current_week"]]
+        league_wins = (completed.groupby("Team")[list(CATEGORIES)].sum()
+                       .reindex(teams_list, fill_value=0).to_dict("index"))
         wins = league_wins[selected_team]
         cards = "".join(
-            f'<div class="category-win-card"><b>{category}</b><strong>{count}</strong>'
+            f'<div class="category-win-card"><b>{category}</b><strong>{count:g}</strong>'
             f'<span>{"win" if count == 1 else "wins"}</span></div>'
             for category, count in wins.items()
         )
@@ -607,19 +630,13 @@ with tabs[0]:
             ]
             leader_cards.append(
                 f'<div class="category-win-card"><b>{category}</b>'
-                f'<strong>{count}</strong>'
+                f'<strong>{count:g}</strong>'
                 f'<span>{"win" if count == 1 else "wins"}</span>'
                 f'<div class="category-win-teams">{"".join(leaders) or "—"}</div></div>'
             )
         st.html("""
 <style>
 .category-win-grid {display:grid;grid-template-columns:repeat(9,minmax(0,1fr));gap:10px;padding-bottom:8px;}
-.category-win-card {text-align:center;border:1px solid #80808045;border-radius:12px;padding:12px 4px;}
-.category-win-card strong {display:block;font-size:26px;line-height:1.3;}
-.category-win-card span {font-size:12px;}
-.category-win-card:has(.category-win-teams) {display:flex;flex-direction:column;}
-.category-win-teams {padding-top:8px;}
-.category-win-team {font-size:13px;font-weight:700;overflow-wrap:anywhere;margin:5px 0;}
 @media(max-width:850px) {.category-win-grid {grid-template-columns:repeat(3,minmax(0,1fr));}}
 </style>
 <h3 style="text-align:center;">Season Wins by Category</h3>
@@ -636,7 +653,12 @@ with tabs[0]:
 # ------------------------------------------
 # region SUB-REGION: TAB 1 - TEAM ROSTER
 # ------------------------------------------
-with tabs[1]:
+def show_roster():
+    snapshot = st.session_state["projection_data"]
+    if "roster_analysis" not in snapshot:
+        league = build_league()
+        with timed("roster_analysis"):
+            snapshot["roster_analysis"] = analyze_rosters(league.teams, league.year)
     st.subheader("Team Roster & 9-Cat Stats")
 
     df_p = st.session_state.get("df_players")
@@ -784,8 +806,7 @@ with tabs[1]:
 # ------------------------------------------
 # region SUB-REGION: TAB 2 - MATCHUP ANALYSIS
 # ------------------------------------------
-with tabs[2]:
-    from html import escape
+def show_matchup():
 
     st.markdown('<h2 style="text-align:center;">Weekly Matchup</h2>',
                 unsafe_allow_html=True)
@@ -793,13 +814,6 @@ with tabs[2]:
 <style>
 .matchup-score {font-size:clamp(32px,5vw,56px);font-weight:800;line-height:1.2;text-align:center;margin:12px 0;}
 .matchup-summary {text-align:center;font-size:13px;opacity:.7;min-height:42px;margin-bottom:18px;}
-.st-key-matchup_week_picker {width:110px;max-width:100%;margin-inline:auto;}
-.st-key-matchup_game_picker {max-width:100%;margin-inline:auto;}
-.st-key-matchup_controls {width:820px;max-width:100%;margin-inline:auto;}
-.st-key-matchup_week_picker label,.st-key-matchup_game_picker label {justify-content:center;width:100%;}
-.st-key-matchup_controls [data-baseweb="select"] [data-baseweb="value-container"] {justify-content:center;text-align:center;}
-.st-key-matchup_controls [data-baseweb="select"] [data-baseweb="value-container"] > div {text-align:center;}
-.st-key-matchup_controls [data-baseweb="select"] > div > div:first-child {justify-content:center;text-align:center;}
 </style>
 """, unsafe_allow_html=True)
 
@@ -807,148 +821,114 @@ with tabs[2]:
         league = build_league()
         curr_w = st.session_state.get("current_week", getattr(league, "currentMatchupPeriod", 2))
 
-        # בחירת שבוע דינמית (משבוע 1 ועד השבוע האקטיבי)
-        weeks_list = list(range(1, curr_w + 1))
-
-        with st.container(key="matchup_controls"):
-            matchup_column, week_column = st.columns([5, 1], gap="small", vertical_alignment="bottom")
-        with week_column:
-            with st.container(key="matchup_week_picker"):
-                selected_week = st.selectbox("Select Week", weeks_list, index=len(weeks_list) - 1)
-
+        selected_week = week_picker(curr_w)
         boxes = league.box_scores(selected_week)
+        games = {(box.home_team.team_id, box.away_team.team_id): box for box in boxes
+                 if hasattr(box.home_team, "team_id") and hasattr(box.away_team, "team_id")}
+        if games:
+            selected_pair = matchup_cards(games, selected_week, curr_w,
+                                          st.session_state.get("projection_data", {}).get("results", {}))
+            box = games[selected_pair]
+            h_team = box.home_team.team_name.strip()
+            a_team = box.away_team.team_name.strip()
 
-        if boxes:
-            matchup_dict = {}
-            for box in boxes:
-                h_team = box.home_team.team_name.strip()
-                a_team = box.away_team.team_name.strip()
-                label = f"{h_team} vs {a_team}"
-                matchup_dict[label] = box
+            team_colors = st.session_state.get("TEAM_COLORS", {})
+            h_color = team_colors.get(h_team, "#1f77b4")
+            a_color = team_colors.get(a_team, "#e377c2")
 
-            picker_width = min(680, max(280, max(len(label) for label in matchup_dict) * 8 + 60))
-            st.markdown(f'<style>.st-key-matchup_controls {{width:{picker_width + 126}px;}}'
-                        '.st-key-matchup_game_picker {width:100%;}</style>',
-                        unsafe_allow_html=True)
-            with matchup_column:
-                with st.container(key="matchup_game_picker"):
-                    preferred_team = st.session_state.get("user_team_name")
-                    matchup_labels = list(matchup_dict)
-                    preferred_index = next((i for i, label in enumerate(matchup_labels)
-                                            if preferred_team in (matchup_dict[label].home_team.team_name,
-                                                                  matchup_dict[label].away_team.team_name)), 0)
-                    selected_matchup_label = st.selectbox("Select Matchup", matchup_labels, index=preferred_index,
-                                                         key=f"matchup_choice_{selected_week}_{st.session_state.get('user_team_id', '')}")
+            h_cat_wins = int(getattr(box, 'home_wins', 0))
+            a_cat_wins = int(getattr(box, 'away_wins', 0))
 
-            if selected_matchup_label:
-                box = matchup_dict[selected_matchup_label]
+            ties = max(0, 9 - h_cat_wins - a_cat_wins)
+            projected_categories = {}
+            try:
+                projected_score, projection_note = project_matchup(league, box, selected_week, projected_categories)
+            except (AttributeError, TypeError, ValueError, KeyError):
+                projected_score, projection_note = None, "Projection unavailable: incomplete ESPN data."
+            if projected_score is not None:
+                p_home, p_away = projected_score
+                projected_html = (f'<span style="color:{h_color}">{p_home}</span> '
+                                  f'<span style="opacity:.3">:</span> <span style="color:{a_color}">{p_away}</span>')
+            else:
+                projected_html = '<span style="opacity:.45">— : —</span>'
+            h_stats = getattr(box, "home_stats", {}) or {}
+            a_stats = getattr(box, "away_stats", {}) or {}
+            categories = ["PTS", "REB", "AST", "STL", "BLK", "3PM", "FG%", "FT%", "TO"]
 
-                h_team = box.home_team.team_name.strip()
-                a_team = box.away_team.team_name.strip()
+            def category_table(home_stats, away_stats):
+                rows = []
+                for cat in categories:
+                    def read_value(stats):
+                        value = stats.get(cat)
+                        return value.get("value") if isinstance(value, dict) else value
 
-                team_colors = st.session_state.get("TEAM_COLORS", {})
-                h_color = team_colors.get(h_team, "#1f77b4")
-                a_color = team_colors.get(a_team, "#e377c2")
+                    h_value, a_value = read_value(home_stats), read_value(away_stats)
+                    available = h_value is not None and a_value is not None
+                    h_value = float(h_value) if h_value is not None else None
+                    a_value = float(a_value) if a_value is not None else None
+                    winner = category_winner(h_value, a_value, cat) if available else 0
+                    h_leads = winner == 1
+                    a_leads = winner == -1
 
-                h_cat_wins = int(getattr(box, 'home_wins', 0))
-                a_cat_wins = int(getattr(box, 'away_wins', 0))
+                    def cell(value, leads, color):
+                        text = "&mdash;" if value is None else (f"{value:.3f}" if cat in ("FG%", "FT%") else f"{value:,.1f}".removesuffix(".0"))
+                        style = f"color:{color};font-weight:750;" if leads else "color:inherit;opacity:.7;"
+                        return f'<td style="{style}">{text}</td>'
 
-                ties = max(0, 9 - h_cat_wins - a_cat_wins)
-                status = "Matchup tied" if h_cat_wins == a_cat_wins else (
-                    f"{h_team if h_cat_wins > a_cat_wins else a_team} leads by "
-                    f"{abs(h_cat_wins - a_cat_wins)} categories")
-                projected_categories = {}
-                try:
-                    projected_score, projection_note = project_matchup(league, box, selected_week, projected_categories)
-                except (AttributeError, TypeError, ValueError, KeyError):
-                    projected_score, projection_note = None, "Projection unavailable: incomplete ESPN data."
-                if projected_score is not None:
-                    p_home, p_away = projected_score
-                    projected_html = (f'<span style="color:{h_color}">{p_home}</span> '
-                                      f'<span style="opacity:.3">:</span> <span style="color:{a_color}">{p_away}</span>')
-                else:
-                    projected_html = '<span style="opacity:.45">— : —</span>'
-                h_stats = getattr(box, "home_stats", {}) or {}
-                a_stats = getattr(box, "away_stats", {}) or {}
-                categories = ["PTS", "REB", "AST", "STL", "BLK", "3PM", "FG%", "FT%", "TO"]
+                    rows.append(f'<tr>{cell(h_value, h_leads, h_color)}<td><b>{cat}</b></td>{cell(a_value, a_leads, a_color)}</tr>')
+                return (f'<table class="matchup-breakdown"><thead><tr><th style="color:{h_color};">{escape(h_team)}</th>'
+                        f'<th>Category</th><th style="color:{a_color};">{escape(a_team)}</th></tr></thead>'
+                        f'<tbody>{"".join(rows)}</tbody></table>')
 
-                def category_table(home_stats, away_stats):
-                    rows = []
-                    for cat in categories:
-                        def read_value(stats):
-                            value = stats.get(cat)
-                            return value.get("value") if isinstance(value, dict) else value
-
-                        h_value, a_value = read_value(home_stats), read_value(away_stats)
-                        available = h_value is not None and a_value is not None
-                        h_value = float(h_value) if h_value is not None else None
-                        a_value = float(a_value) if a_value is not None else None
-                        winner = category_winner(h_value, a_value, cat) if available else 0
-                        h_leads = winner == 1
-                        a_leads = winner == -1
-
-                        def cell(value, leads, color):
-                            text = "&mdash;" if value is None else (f"{value:.3f}" if cat in ("FG%", "FT%") else f"{value:,.1f}".removesuffix(".0"))
-                            style = f"color:{color};font-weight:750;" if leads else "color:inherit;opacity:.7;"
-                            return f'<td style="{style}">{text}</td>'
-
-                        rows.append(f'<tr>{cell(h_value, h_leads, h_color)}<td><b>{cat}</b></td>{cell(a_value, a_leads, a_color)}</tr>')
-                    return (f'<table class="matchup-breakdown"><thead><tr><th>{escape(h_team)}</th>'
-                            f'<th>Category</th><th>{escape(a_team)}</th></tr></thead>'
-                            f'<tbody>{"".join(rows)}</tbody></table>')
-
-                st.markdown("""
+            st.markdown("""
 <style>
-.matchup-breakdowns {display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px;direction:ltr;max-width:1150px;margin:0 auto;}
-.matchup-breakdowns section {display:flex;flex-direction:column;min-width:0;border:1px solid #80808035;border-radius:12px;padding:12px;background:linear-gradient(135deg,#8080800b,#80808002);}
-.matchup-breakdowns .matchup-breakdown {margin-top:auto;}
-.matchup-breakdowns p {text-align:center;font-size:13px;line-height:1.4;opacity:.75;min-height:0;margin:8px 0;}
-.matchup-breakdowns h3 {text-align:center;font-size:22px;margin:2px 0 10px;}
-.matchup-breakdowns .remaining-days {text-align:center;font-size:13px;opacity:.65;margin:-4px 0 6px;}
-.matchup-breakdowns .matchup-score {font-size:34px;margin:8px 0;}
+.matchup-breakdowns {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;direction:ltr;max-width:940px;margin:0 auto;}
+.matchup-breakdowns section {display:flex;flex-direction:column;min-width:0;border:1px solid #80808035;border-radius:12px;padding:8px 10px 10px;background:linear-gradient(135deg,#8080800b,#80808002);}
+.matchup-breakdowns .matchup-breakdown {margin:0;}
+.matchup-breakdowns .result-title {font-weight:700;text-align:center;font-size:22px;line-height:1.25;margin:0;padding:0;}
+.matchup-breakdowns .remaining-days {display:block;text-align:center;margin:2px 0 0;line-height:1.2;font-size:13px;font-weight:400;opacity:.7;white-space:nowrap;}
+.matchup-breakdowns .matchup-score {font-size:34px;line-height:1.1;margin:2px 0 6px;}
 .matchup-breakdowns .matchup-summary {font-size:13px;min-height:0;margin-bottom:12px;}
 .matchup-breakdown {width:100%;border-collapse:collapse;table-layout:fixed;}
 .matchup-breakdown th,.matchup-breakdown td {border:1px solid #80808035;padding:7px 8px;text-align:center;font-size:16px;font-variant-numeric:tabular-nums;}
 .matchup-breakdown th {font-size:15px;overflow-wrap:anywhere;}
 .matchup-breakdown th:nth-child(2) {width:22%;}
+@media(min-width:751px) {
+    .matchup-breakdowns section:first-child:not(:only-child) .result-title {margin-bottom:calc(13px * 1.2 + 2px);}
+}
 @media(max-width:750px) {.matchup-breakdowns {grid-template-columns:1fr;}}
 </style>
 """, unsafe_allow_html=True)
-                current_table = category_table(h_stats, a_stats)
-                projected_table = category_table(projected_categories.get("home", {}), projected_categories.get("away", {}))
-                current_score_html = (f'<span style="color:{h_color}">{h_cat_wins}</span> '
-                                      f'<span style="opacity:.3">:</span> <span style="color:{a_color}">{a_cat_wins}</span>')
-                remaining_html = ""
-                if selected_week <= int(league.currentMatchupPeriod):
-                    days_remaining = 0
-                    if selected_week == int(league.currentMatchupPeriod):
-                        days_remaining = sum(day >= int(league.current_week)
-                                             for day in remaining_matchup_periods(league, selected_week))
-                    remaining_label = f"{days_remaining} {'day' if days_remaining == 1 else 'days'} remaining"
-                    remaining_html = f'<div class="remaining-days">{remaining_label}</div>'
-                if selected_week < int(league.currentMatchupPeriod):
-                    st.markdown(
-                        '<div class="matchup-breakdowns" style="grid-template-columns:minmax(0,1fr);max-width:567px;">'
-                        '<section><h3>Final results</h3>'
-                        f'<p>Week {selected_week} &middot; Completed matchup</p>'
-                        f'<div class="matchup-score">{current_score_html}</div>'
-                        f'<div class="matchup-summary">{ties} tied categories</div>'
-                        f'{current_table}</section></div>', unsafe_allow_html=True)
-                else:
-                    st.markdown(
-                        f'<div class="matchup-breakdowns"><section><h3>Current results</h3>'
-                        f'<p>Week {selected_week} &middot; Stats accumulated through the latest refresh.</p>'
-                        f'<div class="matchup-score">{current_score_html}</div>'
-                        f'<div class="matchup-summary">{escape(status)} &middot; {ties} tied categories</div>'
-                        f'{current_table}</section>'
-                        f'<section><h3>Projected final results</h3>'
-                        f'{remaining_html}'
-                        f'<p>Current stats + season averages for remaining games in the active lineup for each day.</p>'
-                        f'<div class="matchup-score">{projected_html}</div>'
-                        f'<div class="matchup-summary">Week {selected_week} &middot; Estimated category wins at the end of the matchup</div>'
-                        f'{projected_table}</section></div>',
-                        unsafe_allow_html=True)
-                    render_win_plan(league, box, selected_week, st.session_state.get("projection_data", {}))
+            current_table = category_table(h_stats, a_stats)
+            projected_table = category_table(projected_categories.get("home", {}), projected_categories.get("away", {}))
+            current_score_html = (f'<span style="color:{h_color}">{h_cat_wins}</span> '
+                                  f'<span style="opacity:.3">:</span> <span style="color:{a_color}">{a_cat_wins}</span>')
+            remaining_html = ""
+            if selected_week <= int(league.currentMatchupPeriod):
+                days_remaining = 0
+                if selected_week == int(league.currentMatchupPeriod):
+                    days_remaining = sum(day >= int(league.current_week)
+                                         for day in remaining_matchup_periods(league, selected_week))
+                remaining_label = f"{days_remaining} {'day' if days_remaining == 1 else 'days'} remaining"
+                remaining_html = f'<span class="remaining-days">({remaining_label})</span>'
+            if selected_week < int(league.currentMatchupPeriod):
+                st.markdown(
+                    '<div class="matchup-breakdowns" style="grid-template-columns:minmax(0,1fr);max-width:567px;">'
+                    '<section><div class="result-title" role="heading" aria-level="3">Final results</div>'
+                    f'<p>Week {selected_week} &middot; Completed matchup</p>'
+                    f'<div class="matchup-score">{current_score_html}</div>'
+                    f'<div class="matchup-summary">{ties} tied categories</div>'
+                    f'{current_table}</section></div>', unsafe_allow_html=True)
+            else:
+                st.markdown(
+                    f'<div class="matchup-breakdowns"><section><div class="result-title" role="heading" aria-level="3">Current results</div>'
+                    f'<div class="matchup-score">{current_score_html}</div>'
+                    f'{current_table}</section>'
+                    f'<section><div class="result-title" role="heading" aria-level="3">Projected final results</div>{remaining_html}'
+                    f'<div class="matchup-score">{projected_html}</div>'
+                    f'{projected_table}</section></div>',
+                    unsafe_allow_html=True)
+                render_win_plan(league, box, selected_week, st.session_state.get("projection_data", {}))
 
         else:
             st.info(f"No matchups found for Week {selected_week}.")
@@ -959,16 +939,26 @@ with tabs[2]:
 # endregion
 
 
-with tabs[3]:
+def show_trades():
+    snapshot = st.session_state["projection_data"]
+    if "trade_model" not in snapshot:
+        league = build_league()
+        with timed("trade_model"):
+            snapshot["trade_model"] = build_trade_model(league.teams, league.year)
     render_trades(st.session_state.get("projection_data", {}).get("trade_model"))
 
 
-with tabs[4]:
+def show_records():
+    snapshot = st.session_state["projection_data"]
+    if "player_records" not in snapshot:
+        league = build_league()
+        with timed("player_records"):
+            snapshot["player_records"] = load_player_records(league, league.league_id, league.year, int(league.current_week))
     render_records(st.session_state.get("projection_data", {}))
     render_player_records(st.session_state.get("projection_data", {}).get("player_records"))
 
 
-with tabs[5]:
+def show_injuries():
     st.markdown('<h2 style="text-align:center;">Injuries &amp; news</h2>', unsafe_allow_html=True)
     st.markdown('<style>.st-key-injury_controls {width:650px;max-width:100%;margin:0 auto 20px;}</style>', unsafe_allow_html=True)
     with st.container(key="injury_controls"):
@@ -976,7 +966,7 @@ with tabs[5]:
         with injury_select_column:
             injury_picker_host = st.empty()
         with injury_refresh_column:
-            injury_clicked = st.button("Refresh injury updates", key="injury_tab_refresh", use_container_width=True)
+            injury_clicked = st.button("Refresh injury updates", key="injury_tab_refresh", width="stretch")
     if injury_clicked:
         try:
             with st.spinner("Checking ESPN injury reports and player updates…"):
@@ -988,9 +978,10 @@ with tabs[5]:
                         if reported_out_today(injury_payload, league, player.playerId, league.current_week):
                             player.injuryStatus = "OUT"
                 st.session_state["df_team_scores"] = calculate_roster_power(league.teams, league.year)
-                st.session_state.setdefault("projection_data", {}).update(load_projections(league))
-                st.session_state["projection_data"]["roster_analysis"] = analyze_rosters(league.teams, league.year)
-                st.session_state["projection_data"]["trade_model"] = build_trade_model(league.teams, league.year)
+                st.session_state.setdefault("projection_data", {}).update(tracked_projections(league))
+                st.session_state["projection_data"].pop("roster_analysis", None)
+                st.session_state["projection_data"].pop("trade_model", None)
+                load_league_data.clear()
                 roster_data = st.session_state.get("df_players")
                 if roster_data is not None:
                     injury_statuses = {(t.team_name, p.name): p.injuryStatus for t in league.teams for p in t.roster}
@@ -1009,6 +1000,15 @@ with tabs[5]:
     else:
         st.info("Refresh injury updates to load ESPN reports and player news.")
 
+
+def show_forecasts():
+    render_forecast_review(build_league())
+
+views = (show_standing, show_roster, show_matchup, show_trades, show_records, show_injuries, show_forecasts)
+for tab, view in zip(tabs, views):
+    if not track_tabs or tab.open:
+        with tab, timed(view.__name__):
+            view()
 
 # region no copyright
 # --- Footer - Legal & Educational Disclaimer ---
@@ -1029,8 +1029,3 @@ st.markdown(
     unsafe_allow_html=True
 )
 # endregion
-
-
-
-with tabs[6]:
-    render_forecast_review(build_league())

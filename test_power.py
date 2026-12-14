@@ -1,11 +1,23 @@
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
-from power import CATEGORIES, calculate_power, calculate_roster_power, weekly_record
+from power import CATEGORIES, standing_rows, calculate_power, calculate_roster_power, weekly_record
 from projections import COUNTS
 
 
 class PowerTests(unittest.TestCase):
+    def test_standing_ties_and_unplayed_week(self):
+        box = SimpleNamespace(home_team=SimpleNamespace(team_name="A"),
+                              away_team=SimpleNamespace(team_name="B"),
+                              home_wins=4, away_wins=3, home_ties=2, away_ties=2,
+                              home_stats={}, away_stats={})
+        self.assertEqual(standing_rows(box, 9, 9), [])
+        box.home_stats = {"AST": {"result": "TIE", "value": 6},
+                          "TO": {"result": "WIN", "value": 2}}
+        home, away = standing_rows(box, 8, 9)
+        self.assertEqual((home["Category Wins"], away["Category Wins"]), (5, 4))
+        self.assertEqual((home["AST"], home["TO"], home["PTS"]), (0.5, 1, 0))
+
     def test_roster_power_excludes_out_and_injured_reserve(self):
         available = [SimpleNamespace(lineupSlot="PG", injuryStatus="ACTIVE"),
                      SimpleNamespace(lineupSlot="BE", injuryStatus="DAY_TO_DAY")]

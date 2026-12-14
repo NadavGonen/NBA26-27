@@ -11,6 +11,13 @@ import pandas as pd
 
 
 class WinPlanTests(unittest.TestCase):
+    def test_win_plan_uses_dashboard_team_or_left_side(self):
+        from win_plan import select_win_plan_team
+        box = NS(home_team=NS(team_id=8), away_team=NS(team_id=3))
+        self.assertIs(select_win_plan_team(box, 3), box.away_team)
+        self.assertIs(select_win_plan_team(box, 8), box.home_team)
+        self.assertIs(select_win_plan_team(box, 5), box.home_team)
+
     def test_weekly_order_includes_negative_swaps_and_stable_ties(self):
         players = {1: NS(name="Zed"), 2: NS(name="Amy"), 3: NS(name="Ben"), 4: NS(name="Unrated")}
         self.assertEqual(weekly_candidate_order(players, {1: .5, 2: .5, 3: -.1}), [2, 1, 3])
@@ -90,6 +97,24 @@ class WinPlanTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             compare_lineup_players([(first, "G")], first, second, ["G"],
                                    first_stats, second_stats, week, opponent)
+
+    def test_large_lineup_search_matches_scalar_scores_and_tie_order(self):
+        from win_plan import best_daily_option
+        from random import Random
+        rng = Random(27)
+        players = [NS(playerId=i, eligibleSlots=["UT"]) for i in range(9)]
+        days = [1, 2, 3]
+        slots = {day: ["UT"] * 4 for day in days}
+        opponent = shooting(dict.fromkeys(COUNTS, 80.0))
+        fixed = dict.fromkeys(COUNTS, 0.0)
+        for tied in (False, True):
+            stats = {(day, p.playerId): {k: 0.0 if tied else rng.random() * 10 for k in COUNTS}
+                     for day in days for p in players}
+            args = players, days, slots, stats, fixed, opponent
+            actual = weekly_lineup_plan(*args)
+            with patch("win_plan.best_daily_option",
+                       lambda options, rest, target, matrix: best_daily_option(options, rest, target, None)):
+                self.assertEqual(actual, weekly_lineup_plan(*args))
 
     def test_weekly_plan_counts_only_games_that_fit(self):
         players = [NS(playerId=i, eligibleSlots=["UT"]) for i in (1, 2)]

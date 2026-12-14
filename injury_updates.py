@@ -32,7 +32,9 @@ def parse_reports(data, now):
             assessment = ("Reported out" if normalized == "OUT" else
                           "Unlikely (doubtful)" if normalized == "DOUBTFUL" or designation == "D" else
                           "Likely (probable), not confirmed" if designation == "P" else "Uncertain · Game-time decision")
-            item = {"player_id": pid, "name": athlete.get("displayName", "Unknown"), "status": normalized,
+            item = {"team_id": str(team.get("id", "")),
+                    "position": (athlete.get("position") or {}).get("abbreviation", ""),
+                    "player_id": pid, "name": athlete.get("displayName", "Unknown"), "status": normalized,
                     "assessment": assessment, "designation": designation, "reported_at": report.get("date"),
                     "headline": report.get("shortComment", ""), "news": report.get("longComment", ""),
                     "expected_return": details.get("returnDate"),
@@ -106,7 +108,7 @@ def render_injuries(league, payload, expanded=False, selection_host=None):
                     rows.append({"Player": player.name, "Team": team.team_name, "Status": player.injuryStatus,
                                  "Assessment": "No matching update; availability remains uncertain", "Latest update": "", "Report time (UTC)": "", "Source": ""})
         if rows:
-            st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True, height=38 + 35 * len(rows) + 4,
+            st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch", height=38 + 35 * len(rows) + 4,
                          column_config={"Source": st.column_config.LinkColumn(display_text="ESPN")})
             selected = st.selectbox("Read player update", [r["Player"] for r in rows], key="injury_player_news")
             pid = next(p.playerId for t in league.teams for p in t.roster if p.name == selected)
@@ -176,6 +178,6 @@ def render_return_watch(league, payload, selected_team):
         st.info("No immediately available injured players have a usable return estimate within 7 days.")
         return
     table = pd.DataFrame(candidates).sort_values(["_quality", "_days", "Player"], ascending=[False, True, True]).drop(columns=["_days", "_quality"])
-    st.dataframe(table, hide_index=True, use_container_width=True,
+    st.dataframe(table, hide_index=True, width="stretch",
                  column_config={"Source": st.column_config.LinkColumn(display_text="ESPN")})
     st.caption("Returns within the next 7 days, regardless of matchup end. Ranked by estimated per-game contribution to your current matchup's categories; this is not a weekly add/drop forecast or a win probability. Return dates are estimates, not confirmed availability. Free agents only, not pending waiver claims.")

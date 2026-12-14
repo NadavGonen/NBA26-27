@@ -96,5 +96,5 @@ def render_roster_analysis(data):
                         f'<div style="font-size:13px;opacity:.75;">{escape(detail)}</div></div>', unsafe_allow_html=True)
     table = pd.DataFrame(players).sort_values("Power impact", ascending=False)
     columns = ["Player", "Overall contribution", "Power impact", "Helps", "Hurts", "Strengths supported", "Roster fit"]
-    st.dataframe(table[columns].style.set_properties(**{"background-color": "#f7f8fa"}), hide_index=True, use_container_width=True,
+    st.dataframe(table[columns].style.set_properties(**{"background-color": "#f7f8fa"}), hide_index=True, width="stretch",
                  column_config={"Power impact": st.column_config.NumberColumn(format="%+.2f")})

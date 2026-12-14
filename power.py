@@ -5,21 +5,27 @@ import pandas as pd
 CATEGORIES = ("PTS", "REB", "AST", "STL", "BLK", "3PM", "FG%", "FT%", "TO")
 
 
-def category_win_counts(records, team_name):
-    """Count category wins against each completed matchup's actual opponent."""
-    from projections import category_winner
-
-    matchups = {(row["Week"], row["Team"], row["Opponent"]): row for row in records}
-    wins = dict.fromkeys(CATEGORIES, 0)
-    for (week, team, opponent), own in matchups.items():
-        if team != team_name:
-            continue
-        rival = matchups.get((week, opponent, team))
-        if rival is None:
-            continue
+def standing_rows(box, week, current_week):
+    """Use ESPN's official category results, including its percentage tiebreaks."""
+    sides = ("home", "away")
+    stats = [getattr(box, side + "_stats", {}) or {} for side in sides]
+    # Before tipoff ESPN reports nine ties even though no games have been played.
+    if week == current_week and not any(
+        (stat or {}).get("value") for team in stats for stat in team.values()
+    ):
+        return []
+    names = [getattr(box, side + "_team").team_name.strip() for side in sides]
+    rows = []
+    for i, side in enumerate(sides):
+        wins = getattr(box, side + "_wins", 0)
+        ties = getattr(box, side + "_ties", 0)
+        row = {"Week": week, "Team": names[i], "Opponent": names[1-i],
+               "Category Wins": wins + ties / 2}
         for cat in CATEGORIES:
-            wins[cat] += category_winner(own.get(cat), rival.get(cat), cat) == 1
-    return wins
+            result = stats[i].get(cat, {}).get("result")
+            row[cat] = {"WIN": 1, "TIE": 0.5}.get(result, 0)
+        rows.append(row)
+    return rows
 
 
 def excluded_from_power(player):

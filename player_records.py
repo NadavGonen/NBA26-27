@@ -125,4 +125,4 @@ def render_player_records(payload):
                     with st.expander(f"All {len(holders)} shared records"):
                         table = holders[["Player", "Team", "Date", "Week"]].copy()
                         table["Team"] = table.Team.map(short_name)
-                        st.dataframe(table, hide_index=True, use_container_width=True)
+                        st.dataframe(table, hide_index=True, width="stretch")
