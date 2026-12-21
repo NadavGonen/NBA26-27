@@ -52,7 +52,3 @@ The dashboard uses the same average first-day contribution per acquisition for e
 | 9.18 | 3.83 | 2.03 | 0.78 | 0.41 | 1.10 | 1.12 |
 
 These figures describe the historical sample. Forecast accuracy is evaluated separately against actual results.
-
-## Contributors
-
-[Nadav Gonen](https://github.com/NadavGonen) and [repository contributors](https://github.com/NadavGonen/NBA26-27/graphs/contributors).
