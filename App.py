@@ -322,6 +322,30 @@ tabs = st.tabs(["Standing", "Roster", "Matchup", "Trades", "Records", "Injuries"
 # ------------------------------------------
 # region SUB-REGION: TAB 0 - STANDINGS
 # ------------------------------------------
+def wins_chart(df_graph, teams_list, team_colors, end_week, marker=None):
+    selection_name = "team_select" if marker is None else "season_select"
+    domain_teams = [t for t in teams_list if t in team_colors]
+    range_colors = [team_colors[t] for t in domain_teams]
+
+    selection = alt.selection_point(fields=['team_name'], name=selection_name)
+
+    chart = alt.Chart(df_graph).mark_line(point=True).encode(
+        x=alt.X('week:Q', title='Week', axis=alt.Axis(labelAngle=0, values=list(range(0, end_week + 1)), format='d'),
+                scale=alt.Scale(domain=[0, max(1, end_week)], nice=False, padding=0)),
+        y=alt.Y('wins:Q', title='Cumulative Category Wins', scale=alt.Scale(zero=True)),
+        color=alt.Color('team_name:N', scale=alt.Scale(domain=domain_teams, range=range_colors),
+                        legend=None),
+        opacity=alt.condition(selection, alt.value(1.0), alt.value(0.2)),
+        strokeWidth=alt.condition(selection, alt.value(4), alt.value(1.5)),
+        tooltip=['team_name', 'week', alt.Tooltip('wins:Q', title='Total Cat Wins')]
+    ).add_params(selection)
+    if marker is not None:
+        rule = alt.Chart(pd.DataFrame({"week": [marker]})).mark_rule(
+            color="#475569", strokeWidth=2, opacity=0.75).encode(x="week:Q")
+        chart = rule + chart
+    return chart.properties(height=380, background="#f7f8fa").configure_view(fill="#f7f8fa")
+
+
 def show_standing():
     st.html("""<style>
 .category-win-card {background-color:#f7f8fa;text-align:center;border:1px solid #80808045;border-radius:12px;padding:12px 4px;}
@@ -424,7 +448,7 @@ def show_standing():
         selected_from_chart = None
 
         with col_right:
-            st.markdown("<h3 style='text-align: center;'>Weekly Wins Progression (Click line)</h3>",
+            st.markdown("<h3 style='text-align: center;'>Weekly Wins Progression</h3>",
                         unsafe_allow_html=True)
 
             df_week_scores = st.session_state.get("df_week_scores")
@@ -452,22 +476,7 @@ def show_standing():
                         df_graph = df_graph.sort_values(['team_name', 'week'])
                         df_graph['wins'] = df_graph.groupby('team_name')['weekly_cat_wins'].cumsum()
 
-                        domain_teams = [t for t in teams_list if t in team_colors]
-                        range_colors = [team_colors[t] for t in domain_teams]
-
-                        selection = alt.selection_point(fields=['team_name'], name="team_select")
-
-                        chart = alt.Chart(df_graph).mark_line(point=True).encode(
-                            x=alt.X('week:Q', title='Week', axis=alt.Axis(labelAngle=0, values=list(range(0, curr_w + 1)), format='d'),
-                                    scale=alt.Scale(domain=[0, max(1, curr_w)], nice=False, padding=0)),
-                            y=alt.Y('wins:Q', title='Cumulative Category Wins', scale=alt.Scale(zero=True)),
-                            color=alt.Color('team_name:N', scale=alt.Scale(domain=domain_teams, range=range_colors),
-                                            legend=None),
-                            opacity=alt.condition(selection, alt.value(1.0), alt.value(0.2)),
-                            strokeWidth=alt.condition(selection, alt.value(4), alt.value(1.5)),
-                            tooltip=['team_name', 'week', alt.Tooltip('wins:Q', title='Total Cat Wins')]
-                        ).add_params(selection).properties(height=380, background="#f7f8fa").configure_view(fill="#f7f8fa")
-
+                        chart = wins_chart(df_graph, teams_list, team_colors, curr_w)
                         event = st.altair_chart(chart, width="stretch", on_select="rerun",
                                                key=f"standing_history_{st.session_state.get('user_team_id', '')}")
 
@@ -650,6 +659,27 @@ def show_standing():
                 f'<div class="category-win-grid">{"".join(leader_cards)}</div>')
         if snapshot.get("record_errors"):
             st.caption("Some completed matchups could not be loaded. Counts may be incomplete.")
+
+        st.divider()
+        st.html('<h3 style="text-align:center;">Projected Weekly Wins Progression</h3>')
+        try:
+            from datetime import datetime, timezone
+            from season_projection import projected_rows
+            league = st.session_state["league"]
+            end_week = int(league.settings.reg_season_count)
+            current = int(league.currentMatchupPeriod)
+            history = completed.loc[completed["Week"] <= end_week,
+                                    ["Team", "Week", "Category Wins"]].rename(columns={
+                "Team": "team_name", "Week": "week", "Category Wins": "weekly_cat_wins"})
+            rows = [dict(team_name=t, week=0, weekly_cat_wins=0) for t in teams_list]
+            rows.extend(history.to_dict("records"))
+            rows.extend(projected_rows(league, snapshot, datetime.now(timezone.utc)))
+            season = pd.DataFrame(rows).sort_values(["team_name", "week"])
+            season["wins"] = season.groupby("team_name")["weekly_cat_wins"].cumsum()
+            chart = wins_chart(season, teams_list, team_colors, end_week, min(current, end_week))
+            st.altair_chart(chart, width="stretch", key="standing_season_projection")
+        except Exception as error:
+            st.warning(f"Season projection unavailable. Refresh league data. {error}")
 
     else:
         st.info("Please click the 'Load / Refresh Data' button above to load the league table.")

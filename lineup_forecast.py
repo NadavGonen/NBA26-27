@@ -58,6 +58,7 @@ def budgets(league, week, periods):
         history = sum(counts.get(str(w),0) for w in range(week-4,week))
         capacity = sum(len(league.matchup_ids[w]) for w in range(week-4,week))
         result[team["id"]] = dict(remaining=max(0,limit-used), limit=limit,
+            weekly_rate=min(limit, limit*history/capacity),
             expected=max(0,min(limit-used, limit*history/capacity-used)),
             profile=profile)
     return result
