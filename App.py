@@ -39,7 +39,12 @@ def project_matchup(league, box, week, category_totals=None):
     if result:
         if category_totals is not None:
             category_totals.update(result["totals"])
-        note = "Current totals + current-season averages for remaining games in each day's ESPN active lineup."
+        note = "Current totals + scheduled starters + eligible bench replacements."
+        for team in (box.home_team, box.away_team):
+            budget = snapshot.get("acquisitions", {}).get(team.team_id)
+            if budget:
+                note += (f" {team.team_name}: {budget['remaining']}/{budget['limit']} adds left,"
+                         f" {budget['expected']:.1f} projected for open slots.")
         if result["warnings"]:
             note += " Partial estimate: " + "; ".join(result["warnings"])
         return category_score(result["totals"]["home"], result["totals"]["away"]), note

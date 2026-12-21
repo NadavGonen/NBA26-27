@@ -67,6 +67,13 @@ def load_projections(league):
     players = {p.playerId: p for team in league.teams for p in team.roster}
     periods = remaining_matchup_periods(league, week)
     rows, issues, additions = [], [], {}
+    from lineup_forecast import fill_slots, budgets
+    vacancies = {}
+    try:
+        limits = budgets(league, week, periods)
+    except Exception as error:
+        limits = {}
+        issues.append(f"Acquisition estimate unavailable ({type(error).__name__})")
     for day in periods:
         if day < today:
             continue
@@ -88,6 +95,17 @@ def load_projections(league):
                 if len(active) > 6:
                     issues.append(f"Day {day}: more than six active players for {team.team_name}; excluded")
                     continue
+                def unavailable(p):
+                    return (day == today and getattr(p, "injuryStatus", "") in
+                            ("OUT", "INJURED_RESERVE", "SUSPENDED", "SUSPENSION")) or reported_out_today(injury_payload, league, p.playerId, day)
+
+                picks, empty = fill_slots(lineup, players, day, now, unavailable,
+                                          lambda p: averages(p, league.year)[0]["PTS"])
+                active.extend(p for p in lineup if p.playerId in picks)
+                if lineup and any((g := (getattr(p, "schedule", {}) or {})).get(str(day), g.get(day, {})).get("date")
+                                  and g.get(str(day), g.get(day, {}))["date"].timestamp() > now.timestamp()
+                                  for p in players.values()):
+                    vacancies[team.team_id] = vacancies.get(team.team_id, 0) + empty
                 seen = set()
                 for entry in active:
                     if entry.playerId in seen:
@@ -108,7 +126,7 @@ def load_projections(league):
                     if prediction is not None:
                         avg = {key: prediction[key] for key in COUNTS}
                         source = "Validated ML / baseline blend"
-                    if (day == today and getattr(player, "injuryStatus", "") in ("OUT", "INJURED_RESERVE", "SUSPENDED", "SUSPENSION")) or reported_out_today(injury_payload, league, player.playerId, day):
+                    if unavailable(player):
                         avg = dict.fromkeys(COUNTS, 0.0)
                         source = "Unavailable today"
                     total = additions.setdefault(team.team_id, dict.fromkeys(COUNTS, 0.0))
@@ -116,7 +134,16 @@ def load_projections(league):
                         total[key] += avg[key]
                     rows.append({"Day": day, "Game time (UTC)": datetime.fromtimestamp(date.timestamp(), timezone.utc).isoformat(),
                                  "Team": team.team_name, "Player": entry.name,
-                                 "Slot": entry.slot_position, "Source": source, **avg})
+                                 "Slot": picks.get(entry.playerId, entry.slot_position),
+                                 "Source": ("Suggested · " if entry.playerId in picks else "") + source, **avg})
+    for tid, budget in limits.items():
+        profile = budget["profile"]
+        count = min(vacancies.get(tid, 0), budget["expected"])
+        budget["expected"] = count
+        if count and profile["adds"]:
+            extra = additions.setdefault(tid, dict.fromkeys(COUNTS, 0.0))
+            for stat, total in zip(COUNTS, profile["totals"]):
+                extra[stat] += count * total / profile["adds"]
     results = {}
     for box in boxes:
         if not all(hasattr(getattr(box, f"{side}_team", None), "team_id") for side in ("home", "away")):
@@ -141,7 +168,7 @@ def load_projections(league):
         key = (week, box.home_team.team_id, box.away_team.team_id)
         results[key] = {"totals": totals, "score": category_score(totals["home"], totals["away"]),
                         "warnings": sorted(set(warnings))}
-    return {"results": results, "players": rows, "loaded_at": now.isoformat(), "week": week,
+    return {"results": results, "players": rows, "acquisitions": limits, "loaded_at": now.isoformat(), "week": week,
             "days_remaining": sum(day >= today for day in periods),
             "ml_stamp": active_model_stamp(ml_payload, league),
             "injury_stamp": (injury_payload or {}).get("checked_at", "")}
