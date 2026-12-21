@@ -2,14 +2,15 @@
 
 ## Overview
 
-NBA27 helps fantasy basketball managers compare the current weekly score with the projected finish. It tracks nine categories and shows where a lineup change could swing a matchup.
+NBA27 helps ESPN fantasy basketball managers follow their league, evaluate their roster and plan for weekly head-to-head matchups. The dashboard compares the current score with the projected finish across nine categories so managers can see which categories are still within reach.
 
 ## Features
 
-- Compare standings, rosters, injury reports and potential trades.
-- Project points, rebounds, assists, steals, blocks, three-pointers, turnovers, field goal percentage and free throw percentage.
-- Fill open positions with eligible bench players while preserving scheduled starters. Suggestions leave ESPN lineups unchanged.
-- Compare archived forecasts with completed games.
+- **League standings and records** — Compare teams and explore standout player performances.
+- **Matchup forecasts** — Track points, rebounds, assists, steals, blocks, three-pointers, turnovers, field goal percentage and free throw percentage.
+- **Roster and lineup analysis** — Identify strengths and weaknesses, review injuries and find eligible bench players for open positions.
+- **Trade analysis** — Evaluate how potential trades could affect each team’s category strengths.
+- **Forecast accuracy** — Compare saved predictions with actual results.
 
 ## Tech Stack
 
@@ -17,14 +18,11 @@ Python, Streamlit, pandas, NumPy, Plotly, espn-api, scikit-learn and joblib.
 
 ## Architecture
 
-1. `App.py` loads ESPN league data and renders the dashboard.
-2. `lineup_forecast.py` fills vacancies and estimates future acquisitions from each manager’s recent activity, remaining allowance and open slots.
-3. `projections.py` combines current totals with expected player production and acquisitions. It calculates shooting percentages from total makes and attempts.
-4. `matchup_history.py` and `forecast_review.py` archive matchup and player forecasts locally under `.forecast_history/`.
+`App.py` loads league data and displays the dashboard. Separate Python modules handle roster analysis, injury impact, trade evaluation and records. The projection engine combines current matchup totals with expected player performance over the remaining schedule.
 
 ## Dataset
 
-ESPN supplies schedules, rosters, box scores and acquisition limits. The bundled acquisition sample covers 144 roster additions across eight teams in weeks 6–9 of the 2026–27 season. It measures first-day production and excludes the opportunity cost of dropped players. The sample is fixed and specific to the configured league.
+ESPN provides league standings, team rosters, daily lineups, NBA schedules, player statistics and historical box scores. The dashboard also uses injury reports to assess player availability and saves forecasts locally in `.forecast_history/` for comparison with completed games.
 
 ## Installation
 
@@ -42,13 +40,3 @@ py -m venv .venv
 ```
 
 Select **Load / Refresh Data** to fetch the latest league data. The league ID and season are set in `App.py`. If ESPN requires authentication, set the `ESPN_S2` and `SWID` environment variables before launching the app. Keep these values private.
-
-## Results
-
-The dashboard uses the same average first-day contribution per acquisition for every team. Each acquisition carries equal weight in the sample.
-
-| Points | Rebounds | Assists | Steals | Blocks | Threes | Turnovers |
-|---:|---:|---:|---:|---:|---:|---:|
-| 9.18 | 3.83 | 2.03 | 0.78 | 0.41 | 1.10 | 1.12 |
-
-These figures describe the historical sample. Forecast accuracy is evaluated separately against actual results.
