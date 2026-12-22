@@ -136,7 +136,24 @@ def render_records(snapshot):
                 if valid.empty:
                     card(cat, "—", "No recorded data")
                     continue
-                best = valid[cat].min() if cat == "TO" else valid[cat].max()
+                if cat in ("FT%", "TO"):
+                    target = 1 if cat == "FT%" else 0
+                    label = "FT% · 100%" if cat == "FT%" else "TO · 0"
+                    qualifying = valid[valid[cat] == target]
+                    if qualifying.empty:
+                        card(label, "—", "No qualifying days")
+                        continue
+                    counts = qualifying.groupby("Team")["Day"].nunique()
+                    best = counts.max()
+                    leaders = qualifying[qualifying.Team.isin(counts[counts == best].index)]
+                    latest = leaders.sort_values("Day").drop_duplicates("Team", keep="last")
+                    card(label, f"{best} {'day' if best == 1 else 'days'}", holders(latest, daily=True))
+                    if best > 1:
+                        with st.expander("All qualifying dates"):
+                            st.dataframe(leaders.sort_values(["Team", "Day"])[["Team", "Date"]],
+                                         hide_index=True)
+                    continue
+                best = valid[cat].max()
                 leaders = valid[(valid[cat] - best).abs() < 1e-8].sort_values(["Day", "Team"])
                 card(cat, display_value(best, cat), holders(leaders.head(3), daily=True))
                 if len(leaders) > 3:
