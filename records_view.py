@@ -138,25 +138,24 @@ def render_records(snapshot):
                     if valid.empty:
                         card(cat, "—", "No recorded data")
                         continue
+                    best = valid[cat].min() if negative and cat != "TO" else valid[cat].max()
+                    count_days = best == 0
                     if not negative and cat in ("FT%", "TO"):
-                        target = 1 if cat == "FT%" else 0
-                        label = "FT% · 100%" if cat == "FT%" else "TO · 0"
-                        qualifying = valid[valid[cat] == target]
-                        if qualifying.empty:
+                        best = 1 if cat == "FT%" else 0
+                        count_days = True
+                    leaders = valid[(valid[cat] - best).abs() < 1e-8].sort_values(["Day", "Team"])
+                    if count_days:
+                        label = f"{cat} · {display_value(best, cat)}"
+                        if leaders.empty:
                             card(label, "—", "No qualifying days")
                             continue
-                        counts = qualifying.groupby("Team")["Day"].nunique()
-                        best = counts.max()
-                        leaders = qualifying[qualifying.Team.isin(counts[counts == best].index)]
-                        latest = leaders.sort_values("Day").drop_duplicates("Team", keep="last")
-                        card(label, f"{best} {'day' if best == 1 else 'days'}", holders(latest, daily=True))
+                        counts = leaders.groupby("Team")["Day"].nunique()
+                        most_days = counts.max()
+                        winners = leaders[leaders.Team.isin(counts[counts == most_days].index)]
+                        latest = winners.drop_duplicates("Team", keep="last")
+                        card(label, f"{most_days} {'day' if most_days == 1 else 'days'}", holders(latest, daily=True))
                         continue
-                    best = valid[cat].min() if negative and cat != "TO" else valid[cat].max()
-                    leaders = valid[(valid[cat] - best).abs() < 1e-8].sort_values(["Day", "Team"])
-                    card(cat, display_value(best, cat), holders(leaders.head(3), daily=True))
-                    if len(leaders) > 3:
-                        with st.expander(f"All {len(leaders)} shared records"):
-                            st.dataframe(leaders[["Date", "Team"]], hide_index=True)
+                    card(cat, display_value(best, cat), holders(leaders, daily=True))
 
     if not rows:
         return
