@@ -72,9 +72,9 @@ def render_records(snapshot):
 .record-number {font-size:40px;line-height:1.2;font-weight:800;margin:14px 0 12px;letter-spacing:-1px;}
 .record-holder {font-size:14px;font-weight:650;line-height:1.8;overflow-wrap:anywhere;}
 .record-meta {font-size:12px;opacity:.6;font-weight:400;}
-:is(.st-key-category_highs_row,.st-key-category_lows_row,.st-key-daily_team_records_row) .record-card {padding:14px 6px;min-height:0;}
-:is(.st-key-category_highs_row,.st-key-category_lows_row,.st-key-daily_team_records_row) .record-label {font-size:16px;letter-spacing:.5px;}
-:is(.st-key-category_highs_row,.st-key-category_lows_row,.st-key-daily_team_records_row) .record-number {font-size:36px;margin:6px 0 10px;}
+:is(.st-key-category_highs_row,.st-key-category_lows_row,.st-key-daily_team_records_row,.st-key-daily_team_lows_row) .record-card {padding:14px 6px;min-height:0;}
+:is(.st-key-category_highs_row,.st-key-category_lows_row,.st-key-daily_team_records_row,.st-key-daily_team_lows_row) .record-label {font-size:16px;letter-spacing:.5px;}
+:is(.st-key-category_highs_row,.st-key-category_lows_row,.st-key-daily_team_records_row,.st-key-daily_team_lows_row) .record-number {font-size:36px;margin:6px 0 10px;}
 .records-section {text-align:center;font-size:23px;margin:24px 0 20px;}
 </style>
 """, unsafe_allow_html=True)
@@ -127,38 +127,36 @@ def render_records(snapshot):
                     record = valid[(valid[cat] - value).abs() < 1e-8]
                     card(cat, display_value(value, cat), holders(record))
 
-    st.markdown('<h3 class="records-section">Daily Team Records</h3>', unsafe_allow_html=True)
     daily = daily_team_totals((snapshot.get("player_records") or {}).get("rows", []))
-    with st.container(key="daily_team_records_row"):
-        for column, cat in zip(st.columns(len(CATEGORIES), gap="small"), CATEGORIES):
-            with column:
-                valid = daily[daily[cat].notna()]
-                if valid.empty:
-                    card(cat, "—", "No recorded data")
-                    continue
-                if cat in ("FT%", "TO"):
-                    target = 1 if cat == "FT%" else 0
-                    label = "FT% · 100%" if cat == "FT%" else "TO · 0"
-                    qualifying = valid[valid[cat] == target]
-                    if qualifying.empty:
-                        card(label, "—", "No qualifying days")
+    for negative, heading, key in ((False, "Daily Team Records", "daily_team_records_row"),
+                                   (True, "Daily Team Lows", "daily_team_lows_row")):
+        st.markdown(f'<h3 class="records-section">{heading}</h3>', unsafe_allow_html=True)
+        with st.container(key=key):
+            for column, cat in zip(st.columns(len(CATEGORIES), gap="small"), CATEGORIES):
+                with column:
+                    valid = daily[daily[cat].notna()]
+                    if valid.empty:
+                        card(cat, "—", "No recorded data")
                         continue
-                    counts = qualifying.groupby("Team")["Day"].nunique()
-                    best = counts.max()
-                    leaders = qualifying[qualifying.Team.isin(counts[counts == best].index)]
-                    latest = leaders.sort_values("Day").drop_duplicates("Team", keep="last")
-                    card(label, f"{best} {'day' if best == 1 else 'days'}", holders(latest, daily=True))
-                    if best > 1:
-                        with st.expander("All qualifying dates"):
-                            st.dataframe(leaders.sort_values(["Team", "Day"])[["Team", "Date"]],
-                                         hide_index=True)
-                    continue
-                best = valid[cat].max()
-                leaders = valid[(valid[cat] - best).abs() < 1e-8].sort_values(["Day", "Team"])
-                card(cat, display_value(best, cat), holders(leaders.head(3), daily=True))
-                if len(leaders) > 3:
-                    with st.expander(f"All {len(leaders)} shared records"):
-                        st.dataframe(leaders[["Date", "Team"]], hide_index=True)
+                    if not negative and cat in ("FT%", "TO"):
+                        target = 1 if cat == "FT%" else 0
+                        label = "FT% · 100%" if cat == "FT%" else "TO · 0"
+                        qualifying = valid[valid[cat] == target]
+                        if qualifying.empty:
+                            card(label, "—", "No qualifying days")
+                            continue
+                        counts = qualifying.groupby("Team")["Day"].nunique()
+                        best = counts.max()
+                        leaders = qualifying[qualifying.Team.isin(counts[counts == best].index)]
+                        latest = leaders.sort_values("Day").drop_duplicates("Team", keep="last")
+                        card(label, f"{best} {'day' if best == 1 else 'days'}", holders(latest, daily=True))
+                        continue
+                    best = valid[cat].min() if negative and cat != "TO" else valid[cat].max()
+                    leaders = valid[(valid[cat] - best).abs() < 1e-8].sort_values(["Day", "Team"])
+                    card(cat, display_value(best, cat), holders(leaders.head(3), daily=True))
+                    if len(leaders) > 3:
+                        with st.expander(f"All {len(leaders)} shared records"):
+                            st.dataframe(leaders[["Date", "Team"]], hide_index=True)
 
     if not rows:
         return
