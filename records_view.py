@@ -44,6 +44,20 @@ def display_value(value, category):
     return f"{value:.2%}" if category in ("FG%", "FT%") else f"{value:,.1f}".removesuffix(".0")
 
 
+def daily_team_totals(rows):
+    stats = [cat for cat in CATEGORIES if cat not in ("FG%", "FT%")]
+    stats += ["FGM", "FGA", "FTM", "FTA"]
+    keys = ["Team", "Day"]
+    players = pd.DataFrame(rows, columns=keys + ["Date"] + stats)
+    players["Date"] = pd.to_datetime(players["Date"], format="%d/%m/%Y")
+    groups = players.groupby(keys)
+    totals = groups[stats].sum(min_count=1)
+    totals["Date"] = groups["Date"].min().dt.strftime("%d/%m/%Y")
+    for made, attempts, category in (("FGM", "FGA", "FG%"), ("FTM", "FTA", "FT%")):
+        totals[category] = totals[made] / totals[attempts].where(totals[attempts] > 0)
+    return totals.reset_index()
+
+
 def render_records(snapshot):
     st.markdown("""
 <style>
@@ -58,33 +72,31 @@ def render_records(snapshot):
 .record-number {font-size:40px;line-height:1.2;font-weight:800;margin:14px 0 12px;letter-spacing:-1px;}
 .record-holder {font-size:14px;font-weight:650;line-height:1.8;overflow-wrap:anywhere;}
 .record-meta {font-size:12px;opacity:.6;font-weight:400;}
-:is(.st-key-category_highs_row,.st-key-category_lows_row) .record-card {padding:14px 6px;min-height:0;}
-:is(.st-key-category_highs_row,.st-key-category_lows_row) .record-label {font-size:16px;letter-spacing:.5px;}
-:is(.st-key-category_highs_row,.st-key-category_lows_row) .record-number {font-size:36px;margin:6px 0 10px;}
-:is(.st-key-category_highs_row,.st-key-category_lows_row) .record-holder {font-size:14px;}
-:is(.st-key-category_highs_row,.st-key-category_lows_row) .record-meta {font-size:12px;}
+:is(.st-key-category_highs_row,.st-key-category_lows_row,.st-key-daily_team_records_row) .record-card {padding:14px 6px;min-height:0;}
+:is(.st-key-category_highs_row,.st-key-category_lows_row,.st-key-daily_team_records_row) .record-label {font-size:16px;letter-spacing:.5px;}
+:is(.st-key-category_highs_row,.st-key-category_lows_row,.st-key-daily_team_records_row) .record-number {font-size:36px;margin:6px 0 10px;}
 .records-section {text-align:center;font-size:23px;margin:24px 0 20px;}
 </style>
 """, unsafe_allow_html=True)
     rows = snapshot.get("records", [])
     if not rows:
         st.info("Load / Refresh Data to display records from completed matchups.")
-        return
-    df = pd.DataFrame(rows)
+    df = pd.DataFrame(rows, columns=["Week", "Team", "Opponent", *CATEGORIES, "FGA", "FTA"])
     title = "Season Records"
     st.markdown(f'<div class="records-hero"><div class="eyebrow">2026–27 · THE RECORD BOOK</div>'
                 f'<h2>{escape(title)}</h2></div>', unsafe_allow_html=True)
     if snapshot.get("record_errors"):
         st.warning("Some weeks could not be loaded: " + ", ".join(map(str, snapshot["record_errors"])))
 
-    def holders(data):
+    def holders(data, daily=False):
         parts = []
         colors = st.session_state.get("TEAM_COLORS", {})
         def colored_team(name):
             color = escape(colors.get(name, "inherit"), quote=True)
             return f'<span style="color:{color};font-size:14px;font-weight:700;">{escape(short_name(name))}</span>'
-        for _, row in data.sort_values(["Week", "Team"]).iterrows():
-            parts.append(f'<div class="record-meta">Week {int(row.Week)}</div>'
+        for _, row in data.sort_values(["Day" if daily else "Week", "Team"]).iterrows():
+            date_label = escape(row.Date) if daily else f"Week {int(row.Week)}"
+            parts.append(f'<div class="record-meta">{date_label}</div>'
                          f'<div>{colored_team(row.Team)}</div>')
         return '<div style="height:6px;"></div>'.join(parts)
 
@@ -115,6 +127,24 @@ def render_records(snapshot):
                     record = valid[(valid[cat] - value).abs() < 1e-8]
                     card(cat, display_value(value, cat), holders(record))
 
+    st.markdown('<h3 class="records-section">Daily Team Records</h3>', unsafe_allow_html=True)
+    daily = daily_team_totals((snapshot.get("player_records") or {}).get("rows", []))
+    with st.container(key="daily_team_records_row"):
+        for column, cat in zip(st.columns(len(CATEGORIES), gap="small"), CATEGORIES):
+            with column:
+                valid = daily[daily[cat].notna()]
+                if valid.empty:
+                    card(cat, "—", "No recorded data")
+                    continue
+                best = valid[cat].min() if cat == "TO" else valid[cat].max()
+                leaders = valid[(valid[cat] - best).abs() < 1e-8].sort_values(["Day", "Team"])
+                card(cat, display_value(best, cat), holders(leaders.head(3), daily=True))
+                if len(leaders) > 3:
+                    with st.expander(f"All {len(leaders)} shared records"):
+                        st.dataframe(leaders[["Date", "Team"]], hide_index=True)
+
+    if not rows:
+        return
     positive_column, negative_column = st.columns(2, gap="medium")
     for column, negative in ((positive_column, False), (negative_column, True)):
         with column:
