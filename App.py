@@ -13,7 +13,7 @@ import plotly.express as px
 from matchup_history import tracked_projections, save_finals
 from projections import category_winner, category_score, remaining_matchup_periods
 from power import calculate_roster_power, standing_rows, CATEGORIES
-from records_view import capture_records, render_records, short_name
+from records_view import capture_records, render_records_header, render_team_records, render_record_leaderboards, short_name
 from matchup_cards import week_picker, matchup_cards
 from win_plan import render_win_plan
 from roster_analysis import analyze_rosters, render_roster_analysis
@@ -985,12 +985,18 @@ def show_trades():
 
 def show_records():
     snapshot = st.session_state["projection_data"]
-    if "player_records" not in snapshot:
+    if "completed_weeks" not in (snapshot.get("player_records") or {}):
         league = build_league()
         with timed("player_records"):
             snapshot["player_records"] = load_player_records(league, league.league_id, league.year, int(league.current_week))
-    render_records(st.session_state.get("projection_data", {}))
-    render_player_records(st.session_state.get("projection_data", {}).get("player_records"))
+    scope, period = render_records_header()
+    if scope == "Player":
+        render_player_records(snapshot.get("player_records"), period)
+    else:
+        render_team_records(snapshot, period)
+    teams = st.session_state.get("df_teams")
+    team_names = teams["team_name"].str.strip().dropna() if teams is not None and "team_name" in teams else ()
+    render_record_leaderboards(snapshot, team_names)
 
 
 def show_injuries():
